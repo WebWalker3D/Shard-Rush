@@ -649,7 +649,10 @@ void run_lane(std::unique_ptr<Channel> ch,const std::shared_ptr<Transfer>& t,uin
   if(attached)t->remove_lane(ch->fd());
 }
 
-using Spare=std::future<std::unique_ptr<Channel>>;
+// A lane connected during session setup. With the one-round-trip handshake it
+// may already have sent LANE2 for its index, before the OFFER arrived.
+struct SpareLane {std::unique_ptr<Channel> channel;bool announced=false;};
+using Spare=std::future<SpareLane>;
 
 void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t,std::vector<Spare>& spare) {
   if(t->complete())return;
@@ -663,16 +666,19 @@ void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t
     uint32_t id=launched++;
     t->desired_lanes=launched;
     Spare ready;
-    if(!spare.empty()) {ready=std::move(spare.back());spare.pop_back();}
+    if(id<spare.size()) ready=std::move(spare[id]);
     try {threads.emplace_back([&,id,ready=std::move(ready)]() mutable {
       try {
         // A lane connected during session setup skips its own handshakes.
-        std::unique_ptr<Channel> ch;
-        if(ready.valid()) try {ch=ready.get();} catch(const std::exception&) {}
-        if(!ch) ch=connect_channel(host,t->cfg.port,t->cfg.transport);
-        Encoder e;e.bytes(t->session.data(),16);e.bytes(t->secret.data(),32);e.u32(id);
-        ch->send(t->cfg.protocol==2?Lane2:Lane,0,0,e.data);
-        if(t->cfg.protocol==2) ch->use_v2();
+        SpareLane lane;
+        if(ready.valid()) try {lane=ready.get();} catch(const std::exception&) {lane={};}
+        if(!lane.channel) lane={connect_channel(host,t->cfg.port,t->cfg.transport),false};
+        auto& ch=lane.channel;
+        if(!lane.announced) {
+          Encoder e;e.bytes(t->session.data(),16);e.bytes(t->secret.data(),32);e.u32(id);
+          ch->send(t->cfg.protocol==2?Lane2:Lane,0,0,e.data);
+          if(t->cfg.protocol==2) ch->use_v2();
+        }
         expect(*ch,LaneOk,0);
         run_lane(std::move(ch),t,id);
       } catch(const std::exception& e) {t->fail(e.what());}
@@ -834,13 +840,26 @@ int client(const std::string& command,const Options& options,const Config& origi
   std::vector<Spare> spare;
   const bool fixed_single=!original.automatic && original.initial==1;
   const bool many_shards=!sending || uint64_t(source->initial.st_size)>original.chunk;
+  // With the one-round-trip handshake the client names the session, so lanes
+  // that will start at once can announce themselves before the OFFER arrives.
+  // A server hands work to every announced lane, so later lanes wait to announce.
+  const Bytes chosen_session=random_bytes(16),chosen_secret=random_bytes(32);
+  const uint32_t announce=original.protocol==1 ? 0 : std::min(original.initial,original.maximum);
   // Automatic mode may double to four lanes; having them ready makes that step free.
   const uint32_t ready_lanes=std::min(original.automatic?4u:original.initial,original.maximum);
   if(!fixed_single && original.maximum>1 && many_shards)
     for(uint32_t i=0;i<ready_lanes;++i)
-      spare.push_back(std::async(std::launch::async,[host,port=original.port,transport=original.transport] {
-        return connect_channel(host,port,transport);
-      }));
+      spare.push_back(std::async(std::launch::async,
+        [host,port=original.port,transport=original.transport,i,announce,chosen_session,chosen_secret] {
+          SpareLane lane{connect_channel(host,port,transport),false};
+          if(lane.channel->fast() && i<announce) {
+            Encoder e;e.bytes(chosen_session.data(),16);e.bytes(chosen_secret.data(),32);e.u32(i);
+            lane.channel->send(Lane2,0,0,e.data);
+            lane.channel->use_v2();
+            lane.announced=true;
+          }
+          return lane;
+        }));
   auto channel=connect_channel(host,original.port,original.transport);
   uint8_t version=original.protocol;
   if(!version) version=channel->peer_v2()?2:1;
@@ -852,12 +871,25 @@ int client(const std::string& command,const Options& options,const Config& origi
   bool single=!original.automatic && original.initial==1;
   // Bit 2 offers anchored basis tiles, only to a server that advertised them.
   const bool tiles=version==2 && channel->peer_tiles();
-  if(version==2) opening.u8(uint8_t((basis?1:0)|(single?2:0)|(tiles?4:0)));
+  // Bit 3: one-round-trip open. The client names the session and says whether a
+  // pull may resume, so the server can answer OFFER and READY together.
+  const bool fast_open=version==2 && channel->fast();
+  bool may_resume=false;
+  if(fast_open && !sending) {
+    auto path=std::filesystem::path(output);
+    auto journal=path.parent_path()/("."+path.filename().string()+".srp.state");
+    may_resume=std::filesystem::exists(journal);
+  }
+  if(version==2) opening.u8(uint8_t((basis?1:0)|(single?2:0)|(tiles?4:0)|(fast_open?8:0)));
+  if(fast_open) {
+    opening.bytes(chosen_session.data(),16);opening.bytes(chosen_secret.data(),32);opening.u8(uint8_t(may_resume));
+  }
   channel->send(version==2?Open2:Open,0,0,opening.data);
   if(version==2) channel->use_v2();
   auto offer=expect(*channel,version==2?Offer2:Offer);Decoder d(offer.payload);
   auto size=d.u64(),chunk=d.u64();auto maximum=d.u32(),window=d.u32();auto compression=d.u8();
   auto session=d.bytes(16),secret=d.bytes(32);
+  if(fast_open && (session!=chosen_session || secret!=chosen_secret)) throw Error("server changed the session");
   uint8_t flags=version==2?d.u8():0;
   if(flags>15 || (!sending && bool(flags&1)!=bool(basis)) || (!sending && (flags&2)) ||
      ((flags&8) && (!tiles || !(flags&1))))
@@ -889,7 +921,8 @@ int client(const std::string& command,const Options& options,const Config& origi
     t->target=std::make_unique<Target>(open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),
                                        path.filename().string(),t->g,version==2);
     bool resume=t->target->has_resume();
-    if(version==2) channel->send(PullState2,0,0,Bytes{uint8_t(resume)});
+    if(fast_open && !may_resume && resume) throw Error("a partial transfer appeared while opening; rerun to resume it");
+    if(version==2 && !(fast_open && !may_resume)) channel->send(PullState2,0,0,Bytes{uint8_t(resume)});
     if(version==1 || resume) receiver_resume(*channel,*t);
   }
   expect(*channel,Ready,0);
@@ -912,6 +945,7 @@ struct Server {
   Fd root;
   std::mutex mutex;
   std::map<std::string,std::shared_ptr<Transfer>> sessions;
+  std::condition_variable session_added;
   std::atomic<bool> attempted_once{false},failed_once{false};
   std::atomic<bool> finished_once{false};
   std::atomic<uint32_t> controls{0};
@@ -926,9 +960,15 @@ struct Server {
     Decoder d(f.payload);
     auto id=d.bytes(16),secret=d.bytes(32);auto index=d.u32();d.end();
     std::shared_ptr<Transfer> t;
-    {std::lock_guard<std::mutex> lock(mutex);auto found=sessions.find(hex(id.data(),id.size()));
-      if(found==sessions.end())throw Error("unknown or expired transfer session");
-      t=found->second;}
+    {
+      // A one-round-trip client announces lanes before its OPEN is processed.
+      std::unique_lock<std::mutex> lock(mutex);
+      const auto key=hex(id.data(),id.size());
+      const bool waited=session_added.wait_for(lock,std::chrono::seconds(std::min(10,config.transport.timeout)),
+        [&] {return sessions.count(key)!=0;});
+      if(!waited)throw Error("unknown or expired transfer session");
+      t=sessions[key];
+    }
     if(v2!=(t->cfg.protocol==2) || t->inline_lane) throw Error("data lane does not match session mode");
     if(CRYPTO_memcmp(t->secret.data(),secret.data(),32)!=0)throw Error("invalid data lane secret");
     t->add_lane(index,ch->fd());
@@ -944,8 +984,13 @@ struct Server {
     check_leaf(name);auto chunk=d.u64();auto initial=d.u32(),maximum=d.u32(),window=d.u32();auto compression=d.u8();
     uint64_t size=mode==1?d.u64():0;
     uint8_t flags=v2?d.u8():0;
-    if(flags>7 || (mode==1 && (flags&1)) || ((flags&2) && initial!=1))
+    if(flags>15 || (mode==1 && (flags&1)) || ((flags&2) && initial!=1) || ((flags&8) && !ch->fast()))
       throw Error("invalid SRP/2 opening options");
+    Bytes chosen_session,chosen_secret;
+    bool may_resume=true;
+    if(flags&8) {chosen_session=d.bytes(16);chosen_secret=d.bytes(32);auto hint=d.u8();
+      if(hint>1) throw Error("invalid SRP/2 opening options");
+      may_resume=hint;}
     d.end();
     if((mode!=1 && mode!=2) || initial<1 || initial>maximum || maximum>MaxLanes || maximum<1 || window<1 || window>MaxWindow || compression>2)
       throw Error("invalid transfer negotiation");
@@ -956,6 +1001,7 @@ struct Server {
     std::unique_ptr<Source> source;
     if(mode==2) {source=std::make_unique<Source>(openat(root.get(),name.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC));size=uint64_t(source->initial.st_size);}
     auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,mode==2,started);t->source=std::move(source);
+    if(flags&8) {t->session=chosen_session;t->secret=chosen_secret;}
     if(mode==1) {
       if(v2) t->basis=open_basis(c.basis_path);
       t->target=std::make_unique<Target>(dup(root.get()),name,t->g,v2);
@@ -964,12 +1010,14 @@ struct Server {
     t->anchored=t->use_basis && (flags&4) && config.transport.advertise_v2;
     t->inline_lane=v2 && ((flags&2) || c.maximum==1 || t->g.count<=1);
     auto key=hex(t->session.data(),t->session.size());
+    {std::lock_guard<std::mutex> lock(mutex);if(sessions.count(key)) throw Error("transfer session already in use");}
     try {
       bool resume=t->target && t->target->has_resume();
       auto offer=offer_payload(*t);
       if(v2) offer.u8(uint8_t(t->use_basis)|(resume?2:0)|(t->inline_lane?4:0)|(t->anchored?8:0));
       ch->send(v2?Offer2:Offer,0,0,offer.data);
-      if(v2 && t->sender) {
+      if(v2 && t->sender && !may_resume) resume=false;
+      else if(v2 && t->sender) {
         auto reply=expect(*ch,PullState2,1);
         if(reply.payload.size()!=1 || reply.payload[0]>1) throw Error("invalid pull resume state");
         resume=reply.payload[0];
@@ -977,9 +1025,11 @@ struct Server {
       if(!v2 || resume) {
         if(t->sender) sender_resume(*ch,*t);else receiver_resume(*ch,*t);
       }
-      if(!t->inline_lane) {
+      {
+        // Inline sessions are listed too, so a lane announced for one fails at once.
         std::lock_guard<std::mutex> lock(mutex);sessions.emplace(key,t);
       }
+      session_added.notify_all();
       ch->send(Ready,0,0);
       Digest digest{};
       if(t->inline_lane) inline_transfer(*ch,*t);

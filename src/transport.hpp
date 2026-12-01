@@ -80,6 +80,8 @@ struct Header {uint8_t type=0; uint16_t flags=0; uint64_t id=0,offset=0,length=0
 struct Frame {Header header; Bytes payload;};
 struct TransportOptions {
   bool plain=false, advertise_v2=true;
+  // Offer (client) or accept (server) the one-round-trip handshake over TLS ALPN.
+  bool fast=true;
   std::string token, cert, key, pin, ca, congestion;
   int timeout=60;
 };
@@ -88,7 +90,9 @@ class Channel {
   Fd fd_; SSL_CTX* ctx_=nullptr; SSL* ssl_=nullptr;
   int timeout_=60;
   uint8_t version_=1;
-  bool peer_v2_=false, peer_tiles_=false;
+  bool peer_v2_=false, peer_tiles_=false, fast_=false, proof_pending_=false;
+  Digest expected_proof_{};
+  void check_server_proof();
   double absolute_deadline_=0;
   double io_deadline() const;
   void wait_io(short events,double deadline);
@@ -104,6 +108,11 @@ public:
   void set_peer_tiles(bool value) {peer_tiles_=value;}
   // The server supports SRP/2 content-anchored basis tiles (Shard Rush 0.3.0+).
   bool peer_tiles() const {return peer_tiles_;}
+  // Both peers selected the one-round-trip handshake: the token proof is bound
+  // to this TLS session and the client sends its first frame without waiting.
+  bool fast() const {return fast_;}
+  Digest exporter() const;
+  void expect_server_proof(const Digest& proof) {expected_proof_=proof;proof_pending_=true;}
   void set_timeout(int seconds) {timeout_=seconds;}
   void set_deadline(double deadline) {absolute_deadline_=deadline;}
   void setup_tls(const TransportOptions& options,bool server,const std::string& host="");

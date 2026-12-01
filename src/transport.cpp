@@ -47,9 +47,31 @@ Digest auth_digest(const std::string& token,const std::string& role,const Bytes&
   if(!HMAC(EVP_sha256(),token.data(),static_cast<int>(token.size()),message.data(),message.size(),out.data(),&len)||len!=32)throw Error("authentication HMAC failed");
   return out;
 }
+constexpr uint8_t FastProof=30, FastProofOk=31;
 void authenticate(Channel& c,const TransportOptions& o,bool server) {
   const std::string client_domain="SRP1 client authentication v1";
   const std::string server_domain="SRP1 server authentication v1";
+  if(c.fast()) {
+    // Each TLS session exports a unique value, so it replaces the server's
+    // challenge: proofs cannot be replayed on another connection.
+    const auto exported=c.exporter();
+    const Bytes binding(exported.begin(),exported.end());
+    const Digest client=auth_digest(o.token,"SRP fast client authentication v1",binding,{});
+    const Digest proof=auth_digest(o.token,"SRP fast server authentication v1",binding,{});
+    if(server) {
+      Frame f=c.receive(1024);
+      if(f.header.type!=FastProof||f.header.flags||f.header.id||f.header.offset||f.payload.size()!=32||
+         CRYPTO_memcmp(client.data(),f.payload.data(),32)!=0) {send_error(c,"authentication failed");throw Error("authentication failed");}
+      c.send(FastProofOk,0,0,Bytes(proof.begin(),proof.end()));
+    } else {
+      // Do not wait: the server's proof is checked before the first frame is read.
+      c.send(FastProof,0,0,Bytes(client.begin(),client.end()));
+      c.expect_server_proof(proof);
+    }
+    c.set_peer_v2(true);
+    c.set_peer_tiles(true);
+    return;
+  }
   constexpr std::array<uint8_t,8> capabilities{'S','R','P','2',0,'C','A','P'};
   // Released 0.2.0 clients compare only the first eight bytes. The next eight
   // advertise anchored basis tiles; 16 random server bytes and the client's
@@ -183,11 +205,30 @@ void Channel::wait_io(short events,double deadline){
     return;
   }
 }
+namespace {
+constexpr unsigned char FastAlpn[]={11,'s','h','a','r','d','r','u','s','h','/','3'};
+int select_alpn(SSL*,const unsigned char** out,unsigned char* outlen,const unsigned char* in,unsigned inlen,void*){
+  unsigned char* chosen=nullptr;
+  if(SSL_select_next_proto(&chosen,outlen,FastAlpn,sizeof(FastAlpn),in,inlen)!=OPENSSL_NPN_NEGOTIATED)
+    return SSL_TLSEXT_ERR_NOACK;
+  *out=chosen;
+  return SSL_TLSEXT_ERR_OK;
+}
+}
+Digest Channel::exporter() const {
+  static const char label[]="EXPORTER-shardrush-token-binding";
+  Digest out{};
+  if(!ssl_||SSL_export_keying_material(ssl_,out.data(),out.size(),label,sizeof(label)-1,nullptr,0,0)!=1)
+    throw Error(ssl_error("TLS exporter"));
+  return out;
+}
 void Channel::setup_tls(const TransportOptions& o,bool server,const std::string& host){
   ctx_=SSL_CTX_new(server?TLS_server_method():TLS_client_method());if(!ctx_)throw Error(ssl_error("TLS context"));
   if(!SSL_CTX_set_min_proto_version(ctx_,TLS1_3_VERSION)||!SSL_CTX_set_max_proto_version(ctx_,TLS1_3_VERSION))throw Error(ssl_error("TLS1.3 setup"));
   SSL_CTX_set_options(ctx_,SSL_OP_NO_COMPRESSION);
-  if(server){if(SSL_CTX_use_certificate_chain_file(ctx_,o.cert.c_str())!=1||SSL_CTX_use_PrivateKey_file(ctx_,o.key.c_str(),SSL_FILETYPE_PEM)!=1||SSL_CTX_check_private_key(ctx_)!=1)throw Error(ssl_error("TLS certificate/key"));}
+  if(server){if(SSL_CTX_use_certificate_chain_file(ctx_,o.cert.c_str())!=1||SSL_CTX_use_PrivateKey_file(ctx_,o.key.c_str(),SSL_FILETYPE_PEM)!=1||SSL_CTX_check_private_key(ctx_)!=1)throw Error(ssl_error("TLS certificate/key"));
+    // Released servers ignore the ALPN offer, which keeps their handshake unchanged.
+    if(o.fast&&o.advertise_v2)SSL_CTX_set_alpn_select_cb(ctx_,select_alpn,nullptr);}
   else if(o.pin.empty()){
     SSL_CTX_set_verify(ctx_,SSL_VERIFY_PEER,nullptr);
     if(o.ca.empty()){if(SSL_CTX_set_default_verify_paths(ctx_)!=1)throw Error(ssl_error("system trust store"));}
@@ -197,6 +238,7 @@ void Channel::setup_tls(const TransportOptions& o,bool server,const std::string&
   SSL_set_mode(ssl_,SSL_MODE_ENABLE_PARTIAL_WRITE|SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER|SSL_MODE_RELEASE_BUFFERS);
   if(!server){
     SSL_set_tlsext_host_name(ssl_,host.c_str());
+    if(o.fast&&SSL_set_alpn_protos(ssl_,FastAlpn,sizeof(FastAlpn))!=0)throw Error("TLS ALPN setup failed");
     if(o.pin.empty()){
       unsigned char addr[16];
       if(inet_pton(AF_INET,host.c_str(),addr)==1||inet_pton(AF_INET6,host.c_str(),addr)==1){if(X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_),host.c_str())!=1)throw Error("TLS IP verification setup failed");}
@@ -213,6 +255,9 @@ void Channel::setup_tls(const TransportOptions& o,bool server,const std::string&
       wait_io(error==SSL_ERROR_WANT_READ?POLLIN:POLLOUT,handshake_deadline);
     }else throw Error(ssl_error("TLS handshake"));
   }
+  const unsigned char* alpn=nullptr;unsigned alpn_length=0;
+  SSL_get0_alpn_selected(ssl_,&alpn,&alpn_length);
+  fast_=alpn_length==sizeof(FastAlpn)-1&&std::memcmp(alpn,FastAlpn+1,alpn_length)==0;
   if(!server&&!o.pin.empty()){
     X509* cert=SSL_get1_peer_certificate(ssl_);if(!cert)throw Error("server did not send a certificate");Digest d{};unsigned n=0;int ok=X509_digest(cert,EVP_sha256(),d.data(),&n);X509_free(cert);
     Bytes expected=unhex(o.pin);if(ok!=1||n!=32||CRYPTO_memcmp(expected.data(),d.data(),32)!=0)throw Error("server certificate fingerprint does not match --pin");
@@ -271,7 +316,23 @@ void Channel::send_header(const Header& h) {
   auto header=encode_header(h,version_);
   write(header.data(),header.size());
 }
+void Channel::check_server_proof() {
+  // The server's proof was sent with the version-1 envelope before any reply.
+  proof_pending_=false;
+  std::array<uint8_t,32> bytes{};
+  read(bytes.data(),bytes.size());
+  uint64_t length=0;
+  for(unsigned i=24;i<32;++i) length=(length<<8)|bytes[i];
+  if(std::memcmp(bytes.data(),"SRP1",4)||bytes[4]!=1||(bytes[5]!=FastProofOk&&bytes[5]!=4)||length>4096)
+    throw Error("invalid server authentication frame");
+  Bytes payload(length);
+  if(length) read(payload.data(),payload.size());
+  if(bytes[5]==4) throw Error("peer: "+std::string(payload.begin(),payload.end()));
+  if(payload.size()!=32||CRYPTO_memcmp(expected_proof_.data(),payload.data(),32)!=0)
+    throw Error("server authentication failed");
+}
 Header Channel::receive_header(uint64_t limit) {
+  if(proof_pending_) check_server_proof();
   std::array<uint8_t,32> bytes{};
   read(bytes.data(),bytes.size());
   if(std::memcmp(bytes.data(),"SRP",3) || bytes[3]!='0'+version_ ||

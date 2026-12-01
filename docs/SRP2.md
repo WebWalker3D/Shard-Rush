@@ -25,6 +25,35 @@ requires the advertised capability. Explicit version 1 selects the legacy
 wire protocol. A client that requests a local basis also requires version 2.
 A server can limit accepted sessions with the same `--protocol` option.
 
+### One-round-trip handshake (Shard Rush 0.3.0)
+
+A 0.3.0 client offers the TLS ALPN protocol `shardrush/3`. A 0.3.0 server
+selects it; a released server ignores it, and both peers then use the
+challenge exchange above. With `shardrush/3` selected:
+
+- Each side computes 32 bytes from the TLS exporter with label
+  `EXPORTER-shardrush-token-binding` and no context. The client proof is the
+  token HMAC-SHA256 of `SRP fast client authentication v1` followed by that
+  value; the server proof uses `SRP fast server authentication v1`. The
+  exporter is unique to the TLS session, so it replaces the server challenge.
+- The client sends FAST_PROOF (type 30, 32-byte payload, SRP1 envelope) and its
+  first frame (OPEN2 or LANE2) without waiting. The server checks the proof,
+  answers FAST_PROOF_OK (type 31, its proof), and then reads the first frame.
+  The client verifies FAST_PROOF_OK before it reads any reply.
+- OPEN2 bit 3 marks a one-round-trip open, allowed only on such a connection.
+  After the flags byte the client appends the session id (16 bytes), the lane
+  secret (32 bytes), and a u8 that is 1 when a pulling client holds a saved
+  journal. The server uses that session, echoes it in OFFER2, and rejects an id
+  already in use. A pull whose byte is 0 skips PULL_STATE2, so OFFER2 and READY
+  travel together.
+- Because the client named the session, its lanes may send LANE2 as soon as
+  their own TLS handshake completes. The server holds such a lane for up to 10
+  seconds until the session is registered, which happens after any resume
+  negotiation and before READY. The reference client announces early only the
+  lanes it starts immediately, since the server hands work to every lane.
+
+Plain (`--plain`) connections keep the challenge exchange.
+
 Unless specified below all fields follow SRP/1 integer, string and header
 encoding. The following messages have zero flags, id and offset.
 
