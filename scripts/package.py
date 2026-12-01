@@ -20,9 +20,9 @@ def main():
         parser.error("Run make first")
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    name = f"shardrush-0.2.0-linux-{platform.machine()}"
+    name = f"shardrush-0.3.0-linux-{platform.machine()}"
     archive = output / f"{name}.tar.gz"
-    top = "shardrush-0.2.0"
+    top = "shardrush-0.3.0"
     files = [root / p for p in ("LICENSE", "NOTICE", "THIRD_PARTY.md", "README.md", "Makefile", ".gitignore")]
     for directory in ("src", "tests", "docs", "scripts", "benchmarks"):
         for path in sorted((root / directory).rglob("*")):

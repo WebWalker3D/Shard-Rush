@@ -1,6 +1,6 @@
 # Shard Rush
 
-**Shard Rush 0.2.0 transfers files on Linux using the SRP/2 wire protocol.**
+**Shard Rush 0.3.0 transfers files on Linux using the SRP/2 wire protocol.**
 It supports encrypted push and pull, verified resume, and public HTTP(S)
 range downloads. SRP/2 can reconstruct a new file from a previous version at
 the receiver, even when an insertion shifts later offsets. It also recognizes
