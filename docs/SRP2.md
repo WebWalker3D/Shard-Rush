@@ -54,6 +54,28 @@ challenge exchange above. With `shardrush/3` selected:
 
 Plain (`--plain`) connections keep the challenge exchange.
 
+### QUIC transport (optional)
+
+`--transport auto` or `--transport quic` carries the same frames over QUIC
+(RFC 9000) on the UDP port with the same number. It needs OpenSSL 3.5 or newer
+on both peers; `shardrush version` prints `peer QUIC yes` when built with it.
+A server listens for QUIC only with `--transport auto` or `quic`. Each lane and
+the control channel is its own QUIC connection with one bidirectional stream,
+so every lane keeps its own congestion control, as TCP lanes do. QUIC requires
+ALPN `shardrush/3` and therefore always uses the one-round-trip handshake.
+With `auto` the client starts QUIC and, if it is not connected within 250 ms,
+races TCP and keeps whichever connects first; each lane decides separately.
+
+The default is TCP. OpenSSL 3.5's QUIC moved a single 16 MiB stream at
+0.6 MiB/s over a real 119 ms path where TCP moved 3 to 4 MiB/s, and its
+handshake took about three round trips. On a simulated 120 ms path a 64 MiB
+upload took 29.7 s over QUIC and 6.4 s over TCP. QUIC suits short paths or
+networks where only UDP passes.
+
+The reference server keeps every QUIC object on one thread, which relays each
+stream to a worker through a local socket pair. OpenSSL 3.5 stalled for seconds
+when several threads used connections of one listener concurrently.
+
 Unless specified below all fields follow SRP/1 integer, string and header
 encoding. The following messages have zero flags, id and offset.
 

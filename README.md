@@ -207,6 +207,7 @@ shardrush send ./model.gguf RECEIVER_IP \
 | `--compression auto` | Sample before selecting Zstandard for a peer shard |
 | `--compression off` | Useful for already-compressed media, archives and many models |
 | `--congestion NAME` | Select an available Linux TCP algorithm per peer socket |
+| `--transport tcp\|auto\|quic` | Peer transport, default `tcp`. QUIC needs OpenSSL 3.5 on both ends and is slower than TCP on long paths today ([details](docs/SRP2.md#quic-transport-optional)) |
 | `--timeout SECONDS` | Bound operation stalls |
 | `--json` | Machine-readable final metrics on stdout |
 | `--quiet` | Suppress progress output |

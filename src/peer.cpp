@@ -221,6 +221,7 @@ struct Transfer {
   std::unique_ptr<Target> target;
   std::unique_ptr<Source> basis;
   bool use_basis=false, inline_lane=false, anchored=false;
+  const char* transport="tcp";  // of the control connection
   std::shared_ptr<v2::Anchors> anchors=v2::make_anchors();
   std::atomic<uint64_t> literal_bytes{0},basis_bytes{0},repeat_bytes{0},zero_bytes{0};
   std::vector<Digest> hashes;
@@ -228,9 +229,10 @@ struct Transfer {
   std::mutex mutex;
   std::condition_variable changed;
   std::string failure;
-  std::set<int> lane_fds;
+  std::set<Channel*> lane_channels;
   std::set<uint32_t> lane_ids;
   uint64_t retired_progress=0;
+  bool quic_lanes=false;
   uint64_t cursor=0;
   std::atomic<uint64_t> verified{0},verified_count{0},wire{0},resumed{0};
   std::atomic<uint32_t> lanes{0},live{0};
@@ -245,27 +247,29 @@ struct Transfer {
   void fail(const std::string& why) {
     std::lock_guard<std::mutex> l(mutex);
     if(!aborted.exchange(true)) failure=why;
-    for(int fd:lane_fds) ::shutdown(fd,SHUT_RDWR);
+    for(auto* channel:lane_channels) channel->shutdown();
     changed.notify_all();
   }
   void check() {
     if(aborted.load()) {std::lock_guard<std::mutex> l(mutex); throw Error(failure.empty()?"transfer aborted":failure);}
   }
-  void add_lane(uint32_t id,int fd) {
+  void add_lane(uint32_t id,Channel* channel) {
     std::lock_guard<std::mutex> l(mutex);
     if(aborted || closing || id>=cfg.maximum || !lane_ids.insert(id).second)
       throw Error("invalid, duplicate, or expired data lane");
-    lane_fds.insert(fd); ++lanes; ++live;
+    lane_channels.insert(channel); ++lanes; ++live;
+    if(channel->quic()) quic_lanes=true;
   }
-  void remove_lane(int fd) {
+  void remove_lane(Channel* channel) {
     std::lock_guard<std::mutex> l(mutex);
-    retired_progress+=socket_progress(fd).bytes;
-    lane_fds.erase(fd); --live; changed.notify_all();
+    retired_progress+=socket_progress(channel->tcp_fd()).bytes;
+    lane_channels.erase(channel); --live; changed.notify_all();
   }
   struct Progress {uint64_t bytes=0; double rtt=0;};
   // Kernel byte counts move continuously, unlike shard verification, which
   // advances a whole shard at a time and makes one-second samples noisy.
   static Progress socket_progress(int fd) {
+    if(fd<0) return {};  // QUIC lanes: progress falls back to verified bytes.
     struct tcp_info info{};
     socklen_t length=sizeof(info);
     if(getsockopt(fd,IPPROTO_TCP,TCP_INFO,&info,&length)<0 ||
@@ -276,8 +280,8 @@ struct Transfer {
   Progress transport_progress() {
     std::lock_guard<std::mutex> l(mutex);
     Progress total{retired_progress,0};
-    for(int fd:lane_fds) {
-      auto p=socket_progress(fd);
+    for(auto* channel:lane_channels) {
+      auto p=socket_progress(channel->tcp_fd());
       total.bytes+=p.bytes; total.rtt=std::max(total.rtt,p.rtt);
     }
     return total;
@@ -640,13 +644,13 @@ void transfer_lane(Channel& ch,Transfer& t,uint32_t id) {
 void run_lane(std::unique_ptr<Channel> ch,const std::shared_ptr<Transfer>& t,uint32_t id,bool registered=false) {
   bool attached=registered;
   try {
-    if(!attached) {t->add_lane(id,ch->fd());attached=true;}
+    if(!attached) {t->add_lane(id,ch.get());attached=true;}
     transfer_lane(*ch,*t,id);
   } catch(const std::exception& e) {
     try{send_error(*ch,e.what());}catch(...){}
     t->fail(e.what());
   }
-  if(attached)t->remove_lane(ch->fd());
+  if(attached)t->remove_lane(ch.get());
 }
 
 // A lane connected during session setup. With the one-round-trip handshake it
@@ -785,6 +789,7 @@ void report(const Transfer& t,const Digest& manifest,const std::string& directio
       <<",\"logical_bytes\":"<<t.g.size<<",\"wire_bytes\":"<<t.wire
       <<",\"resumed_bytes\":"<<t.resumed<<",\"seconds\":"<<elapsed
       <<",\"mib_per_second\":"<<speed<<",\"streams\":"<<t.lanes
+      <<",\"transport\":\""<<(t.quic_lanes||std::string(t.transport)=="quic"?"quic":"tcp")<<"\""
       <<",\"manifest_sha256\":\""<<json_escape(hex(manifest))<<"\"}\n";
   } else if(!t.cfg.quiet) {
     std::cout<<direction<<" committed "<<t.g.size<<" bytes in "<<elapsed<<" s ("<<speed
@@ -906,6 +911,7 @@ int client(const std::string& command,const Options& options,const Config& origi
   if(c.automatic && (flags&8)) c.initial=std::min(4u,maximum);
   auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,sending,started);
   t->manage_lanes=c.automatic;
+  t->transport=channel->quic()?"quic":"tcp";
   t->session=std::move(session);t->secret=std::move(secret);t->source=std::move(source);
   t->use_basis=flags&1;
   t->anchored=flags&8;
@@ -935,8 +941,11 @@ int client(const std::string& command,const Options& options,const Config& origi
     auto digest=sending?sender_finish(*channel,*t):receiver_finish(*channel,*t);
     report(*t,digest,command);
   } catch(const std::exception& e) {
-    t->fail(e.what());try{send_error(*channel,e.what());}catch(...){}throw;
+    t->fail(e.what());try{send_error(*channel,e.what());}catch(...){}
+    channel.reset();spare.clear();drain_closing_channels();
+    throw;
   }
+  channel.reset();spare.clear();drain_closing_channels();
   return 0;
 }
 
@@ -969,10 +978,12 @@ struct Server {
       if(!waited)throw Error("unknown or expired transfer session");
       t=sessions[key];
     }
+    // A client may announce lanes before learning the transfer runs inline.
+    if(t->inline_lane && v2) return;
     if(v2!=(t->cfg.protocol==2) || t->inline_lane) throw Error("data lane does not match session mode");
     if(CRYPTO_memcmp(t->secret.data(),secret.data(),32)!=0)throw Error("invalid data lane secret");
-    t->add_lane(index,ch->fd());
-    try{ch->send(LaneOk,0,0);}catch(...) {t->remove_lane(ch->fd());throw;}
+    t->add_lane(index,ch.get());
+    try{ch->send(LaneOk,0,0);}catch(...) {t->remove_lane(ch.get());throw;}
     run_lane(std::move(ch),t,index,true);
   }
   void control(std::unique_ptr<Channel>& ch,const Frame& f) {
@@ -1001,6 +1012,7 @@ struct Server {
     std::unique_ptr<Source> source;
     if(mode==2) {source=std::make_unique<Source>(openat(root.get(),name.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC));size=uint64_t(source->initial.st_size);}
     auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,mode==2,started);t->source=std::move(source);
+    t->transport=ch->quic()?"quic":"tcp";
     if(flags&8) {t->session=chosen_session;t->secret=chosen_secret;}
     if(mode==1) {
       if(v2) t->basis=open_basis(c.basis_path);
@@ -1079,13 +1091,43 @@ int serve(const Options& options,const Config& config) {
   auto directory=options.get("dir");if(directory.empty())throw Error("serve requires --dir DIR");
   if(!config.basis_path.empty()) (void)open_basis(config.basis_path);
   Server server(config,open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),options.has("once"));
-  Fd listener(listen_tcp(options.get("host","127.0.0.1"),config.port));
-  if(!config.quiet)std::cerr<<"listening on "<<options.get("host","127.0.0.1")<<":"<<config.port<<"\n";
+  const auto host=options.get("host","127.0.0.1");
+  const auto& mode=config.transport.transport;
+  Fd listener(mode=="quic" ? -1 : listen_tcp(host,config.port));
+  // QUIC listens on the same port number over UDP. In auto mode a build or
+  // port without QUIC simply serves TCP.
+  std::unique_ptr<QuicServer> quic;
+  std::mutex quic_mutex;
+  std::vector<std::future<void>> quic_workers;
+  if(mode!="tcp" && !config.transport.plain) {
+    try {
+      quic=std::make_unique<QuicServer>(host,config.port,config.transport,[&](std::unique_ptr<Channel> channel) {
+        std::lock_guard<std::mutex> lock(quic_mutex);
+        quic_workers.push_back(std::async(std::launch::async,[&server,channel=std::move(channel)]() mutable {
+          try {authenticate_accepted(*channel,server.config.transport);}
+          catch(const std::exception& e) {
+            if(!server.config.quiet) {std::lock_guard<std::mutex> lock(output_mutex);std::cerr<<"authentication: "<<e.what()<<"\n";}
+            return;
+          }
+          server.connection(std::move(channel));
+        }));
+      });
+    } catch(const std::exception& e) {
+      if(mode=="quic") throw;
+      if(!config.quiet && quic_available()) std::cerr<<"QUIC unavailable: "<<e.what()<<"\n";
+    }
+  }
+  if(!config.quiet)std::cerr<<"listening on "<<host<<":"<<config.port<<(quic?(listener.get()>=0?" (TCP and QUIC)":" (QUIC)"):"")<<"\n";
   std::vector<std::future<void>> workers;
-  while(!server.finished_once) {
-    workers.erase(std::remove_if(workers.begin(),workers.end(),[](auto& worker) {
+  auto prune=[](std::vector<std::future<void>>& list) {
+    list.erase(std::remove_if(list.begin(),list.end(),[](auto& worker) {
       if(worker.wait_for(std::chrono::seconds(0))==std::future_status::ready){worker.get();return true;}return false;
-    }),workers.end());
+    }),list.end());
+  };
+  while(!server.finished_once) {
+    prune(workers);
+    {std::lock_guard<std::mutex> lock(quic_mutex);prune(quic_workers);}
+    if(listener.get()<0) {std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;}
     struct pollfd pfd{listener.get(),POLLIN,0};
     int ready=poll(&pfd,1,200);
     if(ready<0) {if(errno==EINTR)continue;throw Error(errno_text("poll listener"));}
@@ -1103,6 +1145,11 @@ int serve(const Options& options,const Config& config) {
     } catch(const std::exception& e) {if(!config.quiet)std::cerr<<"accept: "<<e.what()<<"\n";}
   }
   listener.reset();for(auto& worker:workers)worker.get();
+  {std::vector<std::future<void>> pending;
+   {std::lock_guard<std::mutex> lock(quic_mutex);pending.swap(quic_workers);}
+   for(auto& worker:pending)worker.get();}
+  quic.reset();
+  drain_closing_channels();
   return server.once && server.failed_once.load() ? 1 : 0;
 }
 } // namespace
@@ -1111,7 +1158,7 @@ int peer_main(const std::string& command,const Args& args) {
   double started=monotonic_seconds();
   auto options=parse_options(args,{"plain","once","json","quiet","help"});
   const std::set<std::string> known={"dir","host","port","once","name","output","streams","max-streams",
-    "chunk-size","window","compression","protocol","basis","plain","cert","key","pin","ca","token-file","timeout","json","quiet","congestion","help"};
+    "chunk-size","window","compression","protocol","basis","plain","cert","key","pin","ca","token-file","timeout","json","quiet","congestion","transport","help"};
   for(const auto& pair:options.values)if(!known.count(pair.first))throw Error("unknown peer option --"+pair.first);
   auto c=config(options,command=="serve");
   if(command=="serve")return serve(options,c);

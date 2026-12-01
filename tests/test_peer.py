@@ -130,12 +130,15 @@ class PeerIntegrationTests(unittest.TestCase):
     def test_auto_controller_retires_unhelpful_lane(self) -> None:
         leaf = self.name("payload")
         source = self.local / leaf
-        size = 96 * MIB
+        # Two lanes with a four-shard window saturate the shared budget, so the
+        # doubling to four adds nothing and must be retired. The file is large
+        # enough for the controller's settle and 2 s measurement windows.
+        size = 128 * MIB
         write_fixture(source, size)
         journal = self.remote / f".{leaf}.srp.state"
         with SharedRateRelay(self.plain.port, 16 * MIB) as relay:
             options = self.options(streams="auto", port=relay.port)
-            options[options.index("--window") + 1] = "1"
+            options[options.index("--window") + 1] = "4"
             options[options.index("--max-streams") + 1] = "4"
             command = [str(self.binary), "send", str(source), HOST, "--name", leaf, *options]
             started = time.monotonic()
@@ -143,7 +146,7 @@ class PeerIntegrationTests(unittest.TestCase):
             peak_threads = 0
             retired_before_completion = False
             try:
-                while process.poll() is None and time.monotonic() - started < 15:
+                while process.poll() is None and time.monotonic() - started < 20:
                     try:
                         threads = len(list(Path(f"/proc/{process.pid}/task").iterdir()))
                         peak_threads = max(peak_threads, threads)
