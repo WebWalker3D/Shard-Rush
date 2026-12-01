@@ -1,0 +1,221 @@
+{
+  "scenario": "local HTTP/1.1, explicit per-connection cap; synthetic, not WAN",
+  "size_bytes": 33554432,
+  "per_connection_bytes_per_second": 4194304.0,
+  "file_sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+  "binary_sha256": "6ff8a46a2442d3fbee7fde8f967e34aff1cef5f514fb65e3597ddb2eb6534cca",
+  "repeats": 3,
+  "timing": "process start through native digest+durable publication; curl includes external SHA256+fdatasync+directory fsync",
+  "differences": "curl writes final name directly; SR uses safe partial+no-overwrite publication and also per-piece hashes",
+  "records": [
+    {
+      "mode": "curl",
+      "repeat": 0,
+      "seconds": 8.053811517999975,
+      "mib_per_second": 3.973274011749737,
+      "native": null
+    },
+    {
+      "mode": "sr-4",
+      "repeat": 0,
+      "seconds": 2.0741338400000586,
+      "mib_per_second": 15.428126856075544,
+      "native": {
+        "direction": "download",
+        "bytes": 33554432,
+        "wire_bytes": 33554432,
+        "resumed_bytes": 0,
+        "seconds": 2.06367321,
+        "mib_per_second": 15.5063311,
+        "streams": 4,
+        "sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+        "ranged": true,
+        "connections_created": 4
+      }
+    },
+    {
+      "mode": "curl",
+      "repeat": 2,
+      "seconds": 8.156083350000017,
+      "mib_per_second": 3.9234518121985515,
+      "native": null
+    },
+    {
+      "mode": "sr-1",
+      "repeat": 0,
+      "seconds": 8.129476071999989,
+      "mib_per_second": 3.936293030028866,
+      "native": {
+        "direction": "download",
+        "bytes": 33554432,
+        "wire_bytes": 33554432,
+        "resumed_bytes": 0,
+        "seconds": 8.11844988,
+        "mib_per_second": 3.94163916,
+        "streams": 1,
+        "sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+        "ranged": true,
+        "connections_created": 1
+      }
+    },
+    {
+      "mode": "sr-auto",
+      "repeat": 1,
+      "seconds": 2.889837510999996,
+      "mib_per_second": 11.073286950630923,
+      "native": {
+        "direction": "download",
+        "bytes": 33554432,
+        "wire_bytes": 33554432,
+        "resumed_bytes": 0,
+        "seconds": 2.87693698,
+        "mib_per_second": 11.1229409,
+        "streams": 5,
+        "sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+        "ranged": true,
+        "connections_created": 5
+      }
+    },
+    {
+      "mode": "sr-1",
+      "repeat": 1,
+      "seconds": 8.062183517999983,
+      "mib_per_second": 3.969148051338127,
+      "native": {
+        "direction": "download",
+        "bytes": 33554432,
+        "wire_bytes": 33554432,
+        "resumed_bytes": 0,
+        "seconds": 8.0480648,
+        "mib_per_second": 3.97611113,
+        "streams": 1,
+        "sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+        "ranged": true,
+        "connections_created": 1
+      }
+    },
+    {
+      "mode": "sr-4",
+      "repeat": 1,
+      "seconds": 2.0707556149998254,
+      "mib_per_second": 15.453296259685718,
+      "native": {
+        "direction": "download",
+        "bytes": 33554432,
+        "wire_bytes": 33554432,
+        "resumed_bytes": 0,
+        "seconds": 2.06002479,
+        "mib_per_second": 15.5337936,
+        "streams": 4,
+        "sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+        "ranged": true,
+        "connections_created": 4
+      }
+    },
+    {
+      "mode": "sr-auto",
+      "repeat": 2,
+      "seconds": 2.82453735099989,
+      "mib_per_second": 11.32928902096903,
+      "native": {
+        "direction": "download",
+        "bytes": 33554432,
+        "wire_bytes": 33554432,
+        "resumed_bytes": 0,
+        "seconds": 2.81478531,
+        "mib_per_second": 11.3685402,
+        "streams": 5,
+        "sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+        "ranged": true,
+        "connections_created": 5
+      }
+    },
+    {
+      "mode": "sr-auto",
+      "repeat": 0,
+      "seconds": 2.822793592000153,
+      "mib_per_second": 11.336287602001283,
+      "native": {
+        "direction": "download",
+        "bytes": 33554432,
+        "wire_bytes": 33554432,
+        "resumed_bytes": 0,
+        "seconds": 2.81293633,
+        "mib_per_second": 11.3760129,
+        "streams": 5,
+        "sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+        "ranged": true,
+        "connections_created": 5
+      }
+    },
+    {
+      "mode": "sr-4",
+      "repeat": 2,
+      "seconds": 2.06473326299988,
+      "mib_per_second": 15.498369970320887,
+      "native": {
+        "direction": "download",
+        "bytes": 33554432,
+        "wire_bytes": 33554432,
+        "resumed_bytes": 0,
+        "seconds": 2.05540366,
+        "mib_per_second": 15.568718,
+        "streams": 4,
+        "sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+        "ranged": true,
+        "connections_created": 4
+      }
+    },
+    {
+      "mode": "sr-1",
+      "repeat": 2,
+      "seconds": 8.03886519699995,
+      "mib_per_second": 3.9806613515477514,
+      "native": {
+        "direction": "download",
+        "bytes": 33554432,
+        "wire_bytes": 33554432,
+        "resumed_bytes": 0,
+        "seconds": 8.02923176,
+        "mib_per_second": 3.98543733,
+        "streams": 1,
+        "sha256": "ffb6b983b2492a2d42fb6cc74272399584b6b32037c2b9986bf9ee29855124cf",
+        "ranged": true,
+        "connections_created": 1
+      }
+    },
+    {
+      "mode": "curl",
+      "repeat": 1,
+      "seconds": 8.054366153000046,
+      "mib_per_second": 3.9730004065038456,
+      "native": null
+    }
+  ],
+  "summary": {
+    "curl": {
+      "median_seconds": 8.054366153000046,
+      "median_mib_per_second": 3.9730004065038456,
+      "min_seconds": 8.053811517999975,
+      "max_seconds": 8.156083350000017
+    },
+    "sr-1": {
+      "median_seconds": 8.062183517999983,
+      "median_mib_per_second": 3.969148051338127,
+      "min_seconds": 8.03886519699995,
+      "max_seconds": 8.129476071999989
+    },
+    "sr-4": {
+      "median_seconds": 2.0707556149998254,
+      "median_mib_per_second": 15.453296259685718,
+      "min_seconds": 2.06473326299988,
+      "max_seconds": 2.0741338400000586
+    },
+    "sr-auto": {
+      "median_seconds": 2.82453735099989,
+      "median_mib_per_second": 11.32928902096903,
+      "min_seconds": 2.822793592000153,
+      "max_seconds": 2.889837510999996
+    }
+  }
+}

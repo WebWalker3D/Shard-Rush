@@ -1,0 +1,29 @@
+name: Linux build and integration tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev libcurl4-openssl-dev libzstd-dev python3
+      - name: Build
+        run: make -j2
+      - name: Test
+        run: make test
+      - name: Collect executable and notices
+        run: python3 scripts/package.py
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: shardrush-linux-amd64
+          path: |
+            dist/shardrush-0.1.0-linux-*.tar.gz
+            dist/SHA256SUMS

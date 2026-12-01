@@ -1,0 +1,15 @@
+/build/
+/dist/
+/benchmarks/work/
+shardrush-benchmark.bin
+__pycache__/
+*.pyc
+*.pem
+*-token.txt
+.env
+/incoming/
+*.sr-http.part
+*.sr-http.state*
+.*.srp.part
+.*.srp.state
+.*.srp.lock

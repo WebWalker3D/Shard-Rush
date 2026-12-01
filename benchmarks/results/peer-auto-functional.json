@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "recorded_utc": "2026-12-01T00:15:38.336272+00:00",
+  "scope": "Synthetic aggregate-bandwidth loopback functional regression; not a WAN throughput benchmark.",
+  "test": "test_peer.PeerIntegrationTests.test_auto_controller_retires_unhelpful_lane",
+  "command": "SHARDRUSH_BIN=benchmarks/results/peer-1g/shardrush-benchmark.bin PYTHONPATH=tests python3 -m unittest test_peer.PeerIntegrationTests.test_auto_controller_retires_unhelpful_lane -v",
+  "result": "passed",
+  "unittest_tests_run": 1,
+  "unittest_elapsed_seconds": 7.024,
+  "binary_sha256": "cfaeda9b9426cbaec52f8b18f6d7f57ce7b7a16bb565900a885f5121e48dcaa2",
+  "logical_bytes": 100663296,
+  "shard_bytes": 1048576,
+  "window": 1,
+  "aggregate_relay_bytes_per_second": 16777216,
+  "initial_lanes": 2,
+  "maximum_lanes": 4,
+  "assertions_passed": [
+    "Successful client exit and valid JSON metrics.",
+    "Cumulative registered lanes between 3 and 4: growth beyond the initial two lanes occurred.",
+    "Client thread count fell from its observed peak while more than four MiB remained unjournaled: an active lane retired before normal transfer completion.",
+    "Published destination size and independently computed conventional whole-file SHA-256 match the source."
+  ],
+  "method_note": "The relay enforces one shared byte budget across every TCP connection, so an extra lane cannot raise aggregate capacity. The client process task count is sampled every25ms. This is a functional check of ramp and retirement, not a claimed network-speed result.",
+  "test_source_sha256": "8d9ae16c27e3732a611399d1f6dad33c61d7ad5bfa3b2ac61c1aa4317be4de42",
+  "helper_source_sha256": "258086d896a8f8f3325b270e8934bbcab7ca00bbfe79860dd57972b62a5b728d"
+}

@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: CPAL-1.0
+#include "transport.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <future>
+#include <iostream>
+#include <limits>
+#include <mutex>
+#include <poll.h>
+#include <set>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <thread>
+#include <zstd.h>
+#include <openssl/crypto.h>
+
+namespace sr {
+namespace {
+constexpr uint8_t Open=10, Offer=11, Resume=12, ResumeReply=13, Ready=14;
+constexpr uint8_t Lane=15, LaneOk=16, Batch=17, Data=18, Ack=19;
+constexpr uint8_t Finish=20, Commit=21, LaneDone=22, LanesFinished=23, BatchSent=24;
+constexpr uint8_t ResumeProgress=25;
+constexpr uint16_t Compressed=1;
+constexpr uint64_t MaxChunk=4ULL*1024*1024, MaxShards=1ULL<<20;
+constexpr uint64_t MaxResumeBytes=8ULL*1024*1024;
+constexpr uint64_t ControlLimit=1024*1024;
+constexpr uint32_t MaxLanes=32, MaxWindow=32;
+constexpr size_t Block=256*1024;
+std::mutex output_mutex;
+
+struct Config {
+  TransportOptions transport;
+  uint16_t port=8737;
+  uint64_t chunk=MaxChunk;
+  uint32_t initial=2, maximum=8, window=8;
+  uint8_t compression=2; // off, on, automatic
+  bool automatic=true, json=false, quiet=false;
+};
+
+Config config(const Options& o,bool server) {
+  Config c;
+  c.transport=transport_options(o,server);
+  auto port=o.number("port",8737);
+  if(port==0 || port>65535) throw Error("port must be between 1 and 65535");
+  c.port=uint16_t(port);
+  c.chunk=parse_size(o.get("chunk-size","4MiB"));
+  if(c.chunk<4096 || c.chunk>MaxChunk) throw Error("chunk-size must be between 4KiB and 4MiB");
+  auto maximum=o.number("max-streams",8), window=o.number("window",8);
+  if(maximum<1 || maximum>MaxLanes) throw Error("max-streams must be between 1 and 32");
+  if(window<1 || window>MaxWindow) throw Error("window must be between 1 and 32");
+  c.maximum=uint32_t(maximum); c.window=uint32_t(window);
+  c.automatic=o.get("streams","auto")=="auto";
+  auto streams=c.automatic ? std::min<uint64_t>(2,maximum) : o.number("streams",1);
+  if(streams<1 || streams>maximum) throw Error("streams must be between 1 and max-streams, or auto");
+  c.initial=uint32_t(streams);
+  auto compression=o.get("compression","auto");
+  if(compression=="off") c.compression=0;
+  else if(compression=="on") c.compression=1;
+  else if(compression!="auto") throw Error("compression must be auto, off, or on");
+  c.json=o.has("json"); c.quiet=o.has("quiet");
+  return c;
+}
+
+void require_header(const Header& h,uint8_t type,bool zero=true) {
+  if(h.type!=type || h.flags!=0 || (zero && (h.id!=0 || h.offset!=0)))
+    throw Error("unexpected SRP message or unsupported flags");
+}
+Frame expect(Channel& ch,uint8_t type,uint64_t limit=ControlLimit,bool zero=true) {
+  auto f=ch.receive(std::max<uint64_t>(limit,4096));
+  if(f.payload.size()>limit)throw Error("SRP message exceeds its type-specific limit");
+  require_header(f.header,type,zero); return f;
+}
+void check_leaf(const std::string& name) {
+  if(!safe_leaf(name) || name.empty() || name.front()=='.' || name.size()>180)
+    throw Error("remote name must be a visible leaf filename of at most 180 bytes");
+}
+void regular_private(int fd,const std::string& what) {
+  struct stat st{};
+  if(fstat(fd,&st)<0) throw Error(errno_text("stat "+what));
+  if(!S_ISREG(st.st_mode) || st.st_nlink!=1 || st.st_uid!=geteuid())
+    throw Error(what+" must be a private regular file with one link");
+}
+bool same_source(const struct stat& a,const struct stat& b) {
+  return a.st_dev==b.st_dev && a.st_ino==b.st_ino && a.st_size==b.st_size &&
+    a.st_mtim.tv_sec==b.st_mtim.tv_sec && a.st_mtim.tv_nsec==b.st_mtim.tv_nsec &&
+    a.st_ctim.tv_sec==b.st_ctim.tv_sec && a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
+}
+
+struct Geometry {
+  uint64_t size=0, chunk=MaxChunk, count=0;
+  Geometry()=default;
+  Geometry(uint64_t size_,uint64_t chunk_):size(size_),chunk(chunk_) {
+    if(chunk<4096 || chunk>MaxChunk || size>uint64_t(std::numeric_limits<off_t>::max()))
+      throw Error("unsupported file size or shard size");
+    count=size/chunk+(size%chunk!=0);
+    if(count>MaxShards) throw Error("file needs too many shards; maximum is 1048576");
+  }
+  uint64_t offset(uint64_t i) const {
+    if(i>=count) throw Error("shard index outside file");
+    return i*chunk;
+  }
+  uint64_t length(uint64_t i) const {return std::min(chunk,size-offset(i));}
+};
+
+struct Source {
+  Fd fd;
+  struct stat initial{};
+  explicit Source(int raw):fd(raw) {
+    if(raw<0) throw Error(errno_text("open source"));
+    if(fstat(fd.get(),&initial)<0) throw Error(errno_text("stat source"));
+    if(!S_ISREG(initial.st_mode) || initial.st_size<0) throw Error("source must be a regular file");
+  }
+  void unchanged() const {
+    struct stat current{};
+    if(fstat(fd.get(),&current)<0) throw Error(errno_text("stat source"));
+    if(!same_source(initial,current)) throw Error("source changed during transfer; no destination committed");
+  }
+};
+
+struct Target {
+  Fd directory,lock,file,journal;
+  std::string leaf,part,state,guard;
+  Geometry geometry;
+  std::vector<Digest> hints;
+  std::vector<uint8_t> hinted;
+  bool published=false;
+
+  Target(int directory_fd,std::string name,const Geometry& g):
+      directory(directory_fd),leaf(std::move(name)),geometry(g),hints(g.count),hinted(g.count,0) {
+    if(directory.get()<0) throw Error(errno_text("open destination directory"));
+    check_leaf(leaf);
+    part="."+leaf+".srp.part"; state="."+leaf+".srp.state"; guard="."+leaf+".srp.lock";
+    lock.reset(openat(directory.get(),guard.c_str(),O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600));
+    if(lock.get()<0) throw Error(errno_text("open transfer lock"));
+    regular_private(lock.get(),"transfer lock");
+    if(flock(lock.get(),LOCK_EX|LOCK_NB)<0) throw Error("another transfer owns this destination");
+    struct stat st{};
+    if(fstatat(directory.get(),leaf.c_str(),&st,AT_SYMLINK_NOFOLLOW)==0)
+      throw Error("destination exists; refusing to overwrite "+leaf);
+    if(errno!=ENOENT) throw Error(errno_text("check destination"));
+    bool had_part=fstatat(directory.get(),part.c_str(),&st,AT_SYMLINK_NOFOLLOW)==0;
+    if(!had_part && errno!=ENOENT) throw Error(errno_text("check partial"));
+    if(had_part && (!S_ISREG(st.st_mode) || uint64_t(st.st_size)!=g.size))
+      throw Error("existing partial has incompatible size or type; preserved");
+    file.reset(openat(directory.get(),part.c_str(),O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600));
+    if(file.get()<0) throw Error(errno_text("open partial"));
+    regular_private(file.get(),"partial");
+    if(!had_part && ftruncate(file.get(),off_t(g.size))<0) throw Error(errno_text("size partial"));
+    if(!had_part && g.size>0 && fallocate(file.get(),0,0,off_t(g.size))<0 && errno!=EOPNOTSUPP && errno!=ENOSYS)
+      throw Error(errno_text("allocate destination space"));
+    journal.reset(openat(directory.get(),state.c_str(),O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600));
+    if(journal.get()<0) throw Error(errno_text("open resume journal"));
+    regular_private(journal.get(),"resume journal");
+    if(fstat(journal.get(),&st)<0) throw Error(errno_text("stat resume journal"));
+    Encoder header; header.bytes("SRPST001",8); header.u64(g.size); header.u64(g.chunk);
+    if(st.st_size==0) {
+      write_all_fd(journal.get(),header.data.data(),header.data.size());
+    } else {
+      if(st.st_size<24 || uint64_t(st.st_size)>128ULL*1024*1024)
+        throw Error("resume journal has invalid size; preserved");
+      Bytes bytes(24); pread_all(journal.get(),bytes.data(),bytes.size(),0);
+      if(bytes!=header.data) throw Error("resume journal geometry differs; preserved");
+      for(uint64_t p=24;p+40<=uint64_t(st.st_size);p+=40) {
+        Bytes record(40); pread_all(journal.get(),record.data(),record.size(),p);
+        Decoder d(record); auto i=d.u64(); auto hash=d.bytes(32);
+        if(i<g.count && had_part) {std::copy(hash.begin(),hash.end(),hints[i].begin()); hinted[i]=1;}
+      }
+      // An interrupted record is discarded, allowing future records to align.
+      if(ftruncate(journal.get(),24+((st.st_size-24)/40)*40)<0)
+        throw Error(errno_text("truncate incomplete journal record"));
+    }
+    if(lseek(journal.get(),0,SEEK_END)<0) throw Error(errno_text("seek resume journal"));
+  }
+  void remember(uint64_t i,const Digest& hash) {
+    Encoder e; e.u64(i); e.bytes(hash.data(),hash.size());
+    write_all_fd(journal.get(),e.data.data(),e.data.size());
+  }
+  void publish() {
+    if(fdatasync(file.get())<0) throw Error(errno_text("sync completed file"));
+    // linkat is an atomic no-overwrite operation on the same filesystem.
+    if(linkat(directory.get(),part.c_str(),directory.get(),leaf.c_str(),0)<0)
+      throw Error(errno_text("publish completed file without overwrite"));
+    published=true;
+    if(fsync(directory.get())<0) throw Error(errno_text("sync published directory"));
+    if(unlinkat(directory.get(),part.c_str(),0)<0) throw Error(errno_text("remove published partial"));
+    if(unlinkat(directory.get(),state.c_str(),0)<0) throw Error(errno_text("remove resume journal"));
+    if(fsync(directory.get())<0) throw Error(errno_text("sync completion cleanup"));
+  }
+};
+
+struct Transfer {
+  Geometry g;
+  Config cfg;
+  bool sender=false;
+  std::unique_ptr<Source> source;
+  std::unique_ptr<Target> target;
+  std::vector<Digest> hashes;
+  std::vector<uint8_t> state; // missing, verified, assigned
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::string failure;
+  std::set<int> lane_fds;
+  std::set<uint32_t> lane_ids;
+  uint64_t cursor=0;
+  std::atomic<uint64_t> verified{0},verified_count{0},wire{0},resumed{0};
+  std::atomic<uint32_t> lanes{0},live{0};
+  std::atomic<uint32_t> desired_lanes{1};
+  bool manage_lanes=false;
+  std::atomic<bool> aborted{false},closing{false};
+  Bytes session,secret;
+  double start=0;
+  Transfer(const Geometry& geo,const Config& c,bool send,double started):g(geo),cfg(c),sender(send),
+    hashes(geo.count),state(geo.count,0),desired_lanes(c.initial),session(random_bytes(16)),secret(random_bytes(32)),start(started) {}
+
+  void fail(const std::string& why) {
+    std::lock_guard<std::mutex> l(mutex);
+    if(!aborted.exchange(true)) failure=why;
+    for(int fd:lane_fds) ::shutdown(fd,SHUT_RDWR);
+    changed.notify_all();
+  }
+  void check() {
+    if(aborted.load()) {std::lock_guard<std::mutex> l(mutex); throw Error(failure.empty()?"transfer aborted":failure);}
+  }
+  void add_lane(uint32_t id,int fd) {
+    std::lock_guard<std::mutex> l(mutex);
+    if(aborted || closing || id>=cfg.maximum || !lane_ids.insert(id).second)
+      throw Error("invalid, duplicate, or expired data lane");
+    lane_fds.insert(fd); ++lanes; ++live;
+  }
+  void remove_lane(int fd) {
+    std::lock_guard<std::mutex> l(mutex); lane_fds.erase(fd); --live; changed.notify_all();
+  }
+  bool complete() const {return verified_count.load()==g.count;}
+  std::vector<uint64_t> grant() {
+    std::lock_guard<std::mutex> l(mutex);
+    if(aborted) throw Error(failure);
+    std::vector<uint64_t> out;
+    while(cursor<g.count && out.size()<cfg.window) {
+      auto i=cursor++; if(state[i]==0) {state[i]=2;out.push_back(i);}
+    }
+    return out;
+  }
+  void reserve(const std::vector<uint64_t>& ids) {
+    std::lock_guard<std::mutex> l(mutex);
+    for(auto i:ids) {
+      if(i>=g.count || state[i]!=0) throw Error("duplicate or invalid shard grant");
+      state[i]=2;
+    }
+  }
+  void done(uint64_t i,const Digest& hash,bool resumed_chunk=false) {
+    std::lock_guard<std::mutex> l(mutex);
+    if(i>=g.count || state[i]==1) throw Error("duplicate verified shard");
+    if(target && !resumed_chunk) target->remember(i,hash);
+    hashes[i]=hash; state[i]=1; verified+=g.length(i); ++verified_count;
+    if(resumed_chunk) resumed+=g.length(i);
+    changed.notify_all();
+  }
+  Digest manifest() {
+    check(); if(!complete()) throw Error("transfer is incomplete");
+    Hash h; constexpr char domain[]="SRP/1 ordered shard manifest\0";
+    h.update(domain,sizeof(domain)-1);
+    Encoder e; e.u64(g.size); e.u64(g.chunk); e.u64(g.count); h.update(e.data.data(),e.data.size());
+    for(const auto& digest:hashes) h.update(digest.data(),digest.size());
+    return h.finish();
+  }
+};
+
+Bytes digest_payload(const Digest& d) {return Bytes(d.begin(),d.end());}
+Digest parse_digest(const Bytes& b) {
+  if(b.size()!=32) throw Error("invalid manifest digest length");
+  Digest d{};std::copy(b.begin(),b.end(),d.begin());return d;
+}
+
+Frame resume_wait(Channel& channel,uint8_t expected) {
+  for(;;) {
+    auto f=channel.receive(ControlLimit);
+    if(f.header.type==ResumeProgress) {
+      require_header(f.header,ResumeProgress);
+      if(!f.payload.empty())throw Error("resume progress must have an empty payload");
+      channel.send(ResumeProgress,0,0);
+      continue;
+    }
+    require_header(f.header,expected);
+    return f;
+  }
+}
+void resume_progress(Channel& channel) {
+  channel.send(ResumeProgress,0,0);
+  expect(channel,ResumeProgress,0);
+}
+
+// A resume record is trusted only after fresh local and source reads agree.
+void receiver_resume(Channel& channel,Transfer& t) {
+  auto& dest=*t.target;
+  std::vector<uint64_t> ids;
+  std::vector<Digest> hashes;
+  uint64_t pending_bytes=0;
+  const double interval=t.cfg.transport.timeout/4.0;
+  double last_message=monotonic_seconds();
+  auto exchange=[&] {
+    Encoder e; e.u32(uint32_t(ids.size()));
+    for(size_t k=0;k<ids.size();++k) {e.u64(ids[k]); e.bytes(hashes[k].data(),32);}
+    channel.send(Resume,0,0,e.data);
+    auto f=resume_wait(channel,ResumeReply); Decoder d(f.payload);
+    if(d.u32()!=ids.size()) throw Error("invalid resume reply count");
+    for(size_t k=0;k<ids.size();++k) {
+      if(d.u64()!=ids[k]) throw Error("resume reply index mismatch");
+      auto accepted=d.u8(); if(accepted>1) throw Error("invalid resume reply");
+      if(accepted) t.done(ids[k],hashes[k],true);
+    }
+    d.end(); ids.clear();hashes.clear();pending_bytes=0;last_message=monotonic_seconds();
+  };
+  auto timed_progress=[&] {
+    if(monotonic_seconds()-last_message<interval)return;
+    if(!ids.empty())exchange();
+    else {resume_progress(channel);last_message=monotonic_seconds();}
+  };
+  for(uint64_t i=0;i<t.g.count;++i) if(dest.hinted[i]) {
+    timed_progress();
+    auto current=hash_region(dest.file.get(),t.g.offset(i),t.g.length(i));
+    if(current==dest.hints[i]) {
+      if(t.g.length(i)>MaxResumeBytes-pending_bytes)exchange();
+      ids.push_back(i);hashes.push_back(current);pending_bytes+=t.g.length(i);
+      if(ids.size()==1024 || pending_bytes>=MaxResumeBytes)exchange();
+    }
+    timed_progress();
+  }
+  if(!ids.empty()) exchange();
+  exchange(); // Empty batch terminates resume negotiation.
+}
+void sender_resume(Channel& channel,Transfer& t) {
+  uint64_t examined=0;
+  std::vector<uint8_t> seen(t.g.count,0);
+  for(;;) {
+    auto f=resume_wait(channel,Resume);Decoder d(f.payload);auto count=d.u32();
+    if(count>1024 || count>t.g.count-examined) throw Error("invalid resume request count");
+    std::vector<uint64_t> ids;ids.reserve(count);
+    std::vector<Digest> supplied;supplied.reserve(count);
+    uint64_t requested_bytes=0;
+    // Validate the complete grant before spending any time reading source data.
+    for(uint32_t k=0;k<count;++k) {
+      auto i=d.u64();auto bytes=d.bytes(32);
+      if(i>=t.g.count || seen[i]) throw Error("invalid or duplicate resume shard");
+      auto length=t.g.length(i);
+      if(length>MaxResumeBytes-requested_bytes)throw Error("resume batch exceeds 8MiB source work limit");
+      requested_bytes+=length;seen[i]=1;++examined;
+      Digest digest{};std::copy(bytes.begin(),bytes.end(),digest.begin());
+      ids.push_back(i);supplied.push_back(digest);
+    }
+    d.end();
+    Encoder reply;reply.u32(count);
+    double last_message=monotonic_seconds();
+    for(uint32_t k=0;k<count;++k) {
+      auto i=ids[k];
+      auto hash=hash_region(t.source->fd.get(),t.g.offset(i),t.g.length(i));
+      bool equal=CRYPTO_memcmp(hash.data(),supplied[k].data(),32)==0;
+      reply.u64(i);reply.u8(equal?1:0);
+      if(equal) t.done(i,hash,true);
+      if(k+1<count && monotonic_seconds()-last_message>=t.cfg.transport.timeout/4.0) {
+        resume_progress(channel);last_message=monotonic_seconds();
+      }
+    }
+    channel.send(ResumeReply,0,0,reply.data);
+    if(count==0) break;
+  }
+  t.source->unchanged();
+}
+
+bool worth_compressing(const Bytes& raw) {
+  if(raw.size()<1024) return false;
+  Bytes sample;size_t block=std::min<size_t>(8192,raw.size()/3);
+  sample.insert(sample.end(),raw.begin(),raw.begin()+block);
+  auto middle=raw.size()/2-block/2;
+  sample.insert(sample.end(),raw.begin()+middle,raw.begin()+middle+block);
+  sample.insert(sample.end(),raw.end()-block,raw.end());
+  Bytes compressed(ZSTD_compressBound(sample.size()));
+  size_t n=ZSTD_compress(compressed.data(),compressed.size(),sample.data(),sample.size(),1);
+  return !ZSTD_isError(n) && n*100<sample.size()*90;
+}
+
+Digest send_shard(Channel& ch,Transfer& t,uint64_t i) {
+  t.check();auto length=t.g.length(i),offset=t.g.offset(i);
+  Bytes raw(static_cast<size_t>(length));
+  pread_all(t.source->fd.get(),raw.data(),raw.size(),offset);
+  Bytes encoded;
+  bool compressed=t.cfg.compression==1 || (t.cfg.compression==2 && worth_compressing(raw));
+  if(compressed) {
+    encoded.resize(ZSTD_compressBound(raw.size()));
+    auto n=ZSTD_compress(encoded.data(),encoded.size(),raw.data(),raw.size(),1);
+    if(ZSTD_isError(n)) throw Error(std::string("zstd compression: ")+ZSTD_getErrorName(n));
+    encoded.resize(n);
+    if(t.cfg.compression==2 && n*100>=raw.size()*95) {encoded.clear();compressed=false;}
+  }
+  const auto& body=compressed?encoded:raw;
+  ch.send_header({Data,uint16_t(compressed?Compressed:0),i,offset,uint64_t(body.size()+32)});
+  Hash h;
+  if(compressed) {
+    h.update(raw.data(),raw.size());ch.write(body.data(),body.size());
+  } else {
+    for(size_t p=0;p<raw.size();p+=Block) {
+      auto n=std::min(Block,raw.size()-p); h.update(raw.data()+p,n);ch.write(raw.data()+p,n);
+    }
+  }
+  auto digest=h.finish();ch.write(digest.data(),digest.size());
+  t.wire+=32+body.size()+32;
+  return digest;
+}
+
+Digest receive_shard(Channel& ch,Transfer& t,uint64_t i) {
+  t.check();auto length=t.g.length(i),offset=t.g.offset(i);
+  auto h=ch.receive_header(ZSTD_compressBound(size_t(t.g.chunk))+32);
+  if(h.type==4) {auto b=ch.receive_payload(h,4096);throw Error(std::string(b.begin(),b.end()));}
+  if(h.type!=Data || h.id!=i || h.offset!=offset || (h.flags&~Compressed) || h.length<32)
+    throw Error("invalid DATA frame");
+  uint64_t encoded_size=h.length-32;
+  Hash hash;
+  if(h.flags&Compressed) {
+    if(t.cfg.compression==0) throw Error("compressed data was not negotiated");
+    Bytes encoded(static_cast<size_t>(encoded_size));ch.read(encoded.data(),encoded.size());
+    auto frame_size=ZSTD_findFrameCompressedSize(encoded.data(),encoded.size());
+    auto content_size=ZSTD_getFrameContentSize(encoded.data(),encoded.size());
+    if(ZSTD_isError(frame_size) || frame_size!=encoded.size() || content_size!=length)
+      throw Error("invalid or oversized zstd shard");
+    Bytes raw(static_cast<size_t>(length));
+    ZSTD_DCtx* context=ZSTD_createDCtx();if(!context) throw Error("cannot allocate zstd decoder");
+    auto setting=ZSTD_DCtx_setParameter(context,ZSTD_d_windowLogMax,23);
+    auto n=ZSTD_isError(setting)?setting:ZSTD_decompressDCtx(context,raw.data(),raw.size(),encoded.data(),encoded.size());
+    ZSTD_freeDCtx(context);
+    if(ZSTD_isError(n) || n!=raw.size()) throw Error("zstd shard length mismatch");
+    hash.update(raw.data(),raw.size());pwrite_all(t.target->file.get(),raw.data(),raw.size(),offset);
+  } else {
+    if(encoded_size!=length) throw Error("raw shard length mismatch");
+    Bytes buffer(std::min<uint64_t>(Block,length));
+    for(uint64_t p=0;p<length;p+=buffer.size()) {
+      auto n=size_t(std::min<uint64_t>(buffer.size(),length-p));
+      ch.read(buffer.data(),n);hash.update(buffer.data(),n);pwrite_all(t.target->file.get(),buffer.data(),n,offset+p);
+    }
+  }
+  Digest supplied{};ch.read(supplied.data(),supplied.size());auto actual=hash.finish();
+  if(CRYPTO_memcmp(actual.data(),supplied.data(),32)!=0) throw Error("shard SHA-256 mismatch");
+  t.wire+=32+h.length;return actual;
+}
+
+Bytes batch_payload(const std::vector<uint64_t>& ids) {
+  Encoder e;e.u32(uint32_t(ids.size()));for(auto i:ids)e.u64(i);return e.data;
+}
+std::vector<uint64_t> parse_batch(const Bytes& payload,uint32_t maximum) {
+  Decoder d(payload);auto count=d.u32();if(count>maximum)throw Error("work batch exceeds negotiated window");
+  std::vector<uint64_t> ids;ids.reserve(count);for(uint32_t k=0;k<count;++k)ids.push_back(d.u64());d.end();return ids;
+}
+void sender_lane(Channel& ch,Transfer& t,uint32_t lane_id) {
+  uint64_t last=0;
+  for(;;) {
+    t.check();auto request=expect(ch,Batch,4+8*MaxWindow,false);
+    if(request.header.offset!=0 || request.header.id<=last) throw Error("invalid batch sequence");
+    last=request.header.id;auto ids=parse_batch(request.payload,t.cfg.window);
+    if(ids.empty()) {ch.send(LaneDone,last,0);return;}
+    t.reserve(ids);
+    std::vector<Digest> hashes;hashes.reserve(ids.size());
+    for(auto i:ids) hashes.push_back(send_shard(ch,t,i));
+    ch.send(BatchSent,last,0,Bytes{uint8_t(t.manage_lanes && lane_id>=t.desired_lanes.load())});
+    auto ack=expect(ch,Ack,4+8*MaxWindow,false);
+    if(ack.header.id!=last || ack.header.offset!=0 || parse_batch(ack.payload,t.cfg.window)!=ids)
+      throw Error("invalid verified batch acknowledgement");
+    for(size_t k=0;k<ids.size();++k)t.done(ids[k],hashes[k]);
+  }
+}
+void receiver_lane(Channel& ch,Transfer& t,uint32_t lane_id) {
+  uint64_t sequence=0;
+  bool retire=false;
+  for(;;) {
+    t.check();
+    auto ids=retire?std::vector<uint64_t>{}:t.grant();ch.send(Batch,++sequence,0,batch_payload(ids));
+    if(ids.empty()) {
+      auto end=expect(ch,LaneDone,0,false);
+      if(end.header.id!=sequence || end.header.offset!=0) throw Error("invalid data lane completion");
+      return;
+    }
+    for(auto i:ids) {auto hash=receive_shard(ch,t,i);t.done(i,hash);}
+    auto sent=expect(ch,BatchSent,1,false);
+    if(sent.header.id!=sequence || sent.header.offset!=0 || sent.payload.size()!=1 || sent.payload[0]>1)
+      throw Error("invalid batch completion marker");
+    retire=sent.payload[0] || (t.manage_lanes && lane_id>=t.desired_lanes.load());
+    ch.send(Ack,sequence,0,batch_payload(ids));
+  }
+}
+void run_lane(std::unique_ptr<Channel> ch,const std::shared_ptr<Transfer>& t,uint32_t id,bool registered=false) {
+  bool attached=registered;
+  try {
+    if(!attached) {t->add_lane(id,ch->fd());attached=true;}
+    if(t->sender) sender_lane(*ch,*t,id); else receiver_lane(*ch,*t,id);
+  } catch(const std::exception& e) {
+    try{send_error(*ch,e.what());}catch(...){}
+    t->fail(e.what());
+  }
+  if(attached)t->remove_lane(ch->fd());
+}
+
+void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t) {
+  if(t->complete())return;
+  std::vector<std::thread> threads;
+  struct JoinThreads {
+    std::vector<std::thread>& threads;
+    ~JoinThreads(){for(auto& thread:threads)if(thread.joinable())thread.join();}
+  } joiner{threads};
+  uint32_t launched=0;
+  auto launch=[&] {
+    uint32_t id=launched++;
+    t->desired_lanes=launched;
+    try {threads.emplace_back([&,id] {
+      try {
+        auto ch=connect_channel(host,t->cfg.port,t->cfg.transport);
+        Encoder e;e.bytes(t->session.data(),16);e.bytes(t->secret.data(),32);e.u32(id);
+        ch->send(Lane,0,0,e.data);expect(*ch,LaneOk,0);
+        run_lane(std::move(ch),t,id);
+      } catch(const std::exception& e) {t->fail(e.what());}
+    });} catch(const std::exception& e) {t->fail(e.what());throw;}
+  };
+  uint32_t initial=std::min<uint64_t>(t->cfg.initial,t->g.count-t->verified_count.load());
+  for(uint32_t i=0;i<initial;++i)launch();
+  double previous_time=monotonic_seconds(),previous_rate=0;
+  uint64_t previous_bytes=t->verified.load();
+  bool probing=t->cfg.automatic;
+  // Work grants, rather than payload buffers, cover the application window.
+  for(;;) {
+    std::unique_lock<std::mutex> lock(t->mutex);
+    t->changed.wait_for(lock,std::chrono::milliseconds(100));lock.unlock();
+    if(t->aborted || (t->complete() && t->live==0)) break;
+    auto now=monotonic_seconds();
+    if(probing && now-previous_time>=1.0) {
+      auto bytes=t->verified.load();double rate=double(bytes-previous_bytes)/(now-previous_time);
+      if(previous_rate>0 && rate<previous_rate*1.05) {
+        probing=false;
+        // The newest lane drains its batch, then performs the normal end exchange.
+        t->desired_lanes=std::max<uint32_t>(1,launched-1);
+      }
+      if(probing && rate>0 && launched<t->cfg.maximum && double(t->g.size-bytes)>rate) {
+        previous_rate=rate;launch();
+      }
+      previous_time=now;previous_bytes=bytes;
+    }
+    // All successful workers finish only after the receiver exhausts its queue.
+    if(t->live==0 && t->lanes==launched && !t->complete()) {t->fail("data lanes ended before file completion");break;}
+  }
+  for(auto& thread:threads)thread.join();
+  t->check();if(!t->complete())throw Error("data transfer incomplete");
+}
+
+void wait_server_sender(Transfer& t) {
+  auto deadline=monotonic_seconds()+t.cfg.transport.timeout;
+  uint64_t last=t.verified.load();
+  for(;;) {
+    t.check();if(t.complete() && t.live==0)return;
+    std::unique_lock<std::mutex> lock(t.mutex);t.changed.wait_for(lock,std::chrono::milliseconds(100));lock.unlock();
+    auto progress=t.verified.load();
+    // A slow but active shard may take longer than the inactivity timeout.
+    // Live workers enforce socket read/write timeouts themselves; shard ACKs
+    // are not a network liveness clock.
+    if(progress!=last || t.live.load()>0) {last=progress;deadline=monotonic_seconds()+t.cfg.transport.timeout;}
+    if(monotonic_seconds()>deadline)throw Error("transfer progress timeout");
+  }
+}
+Digest sender_finish(Channel& control,Transfer& t) {
+  t.check();t.source->unchanged();auto digest=t.manifest();
+  control.send(Finish,0,0,digest_payload(digest));
+  auto f=expect(control,Commit,32);
+  if(parse_digest(f.payload)!=digest)throw Error("COMMIT manifest mismatch");
+  return digest;
+}
+Digest receiver_finish(Channel& control,Transfer& t) {
+  auto finish=expect(control,Finish,32);t.check();
+  auto digest=t.manifest();if(parse_digest(finish.payload)!=digest)throw Error("final ordered manifest mismatch");
+  t.closing=true;
+  t.target->publish();control.send(Commit,0,0,digest_payload(digest));return digest;
+}
+void report(const Transfer& t,const Digest& manifest,const std::string& direction) {
+  double elapsed=std::max(0.000001,monotonic_seconds()-t.start);
+  double speed=double(t.g.size)/elapsed/(1024*1024);
+  std::lock_guard<std::mutex> lock(output_mutex);
+  if(t.cfg.json) {
+    std::cout<<"{\"direction\":\""<<json_escape(direction)<<"\",\"bytes\":"<<t.g.size
+      <<",\"logical_bytes\":"<<t.g.size<<",\"wire_bytes\":"<<t.wire
+      <<",\"resumed_bytes\":"<<t.resumed<<",\"seconds\":"<<elapsed
+      <<",\"mib_per_second\":"<<speed<<",\"streams\":"<<t.lanes
+      <<",\"manifest_sha256\":\""<<json_escape(hex(manifest))<<"\"}\n";
+  } else if(!t.cfg.quiet) {
+    std::cout<<direction<<" committed "<<t.g.size<<" bytes in "<<elapsed<<" s ("<<speed
+      <<" MiB/s, "<<t.lanes<<" streams, "<<t.resumed<<" resumed bytes)\n"
+      <<"manifest SHA-256: "<<hex(manifest)<<"\n";
+  }
+}
+
+Encoder offer_payload(const Transfer& t) {
+  Encoder e;e.u64(t.g.size);e.u64(t.g.chunk);e.u32(t.cfg.maximum);e.u32(t.cfg.window);e.u8(t.cfg.compression);
+  e.bytes(t.session.data(),16);e.bytes(t.secret.data(),32);return e;
+}
+
+int client(const std::string& command,const Options& options,const Config& original,double started) {
+  bool sending=command=="send";
+  if(options.positional.size()!=2)throw Error(sending?"send requires FILE HOST":"receive requires HOST REMOTE_NAME");
+  std::string host=options.positional[sending?1:0];
+  std::string name;
+  std::unique_ptr<Source> source;
+  if(sending) {
+    source=std::make_unique<Source>(open(options.positional[0].c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC));
+    name=options.get("name",std::filesystem::path(options.positional[0]).filename().string());
+  } else name=options.positional[1];
+  check_leaf(name);
+  std::string output=options.get("output");
+  if(!sending && output.empty())throw Error("receive requires --output FILE");
+  auto channel=connect_channel(host,original.port,original.transport);
+  Encoder opening;opening.u8(sending?1:2);opening.string(name);opening.u64(original.chunk);
+  opening.u32(original.initial);opening.u32(original.maximum);opening.u32(original.window);opening.u8(original.compression);
+  if(sending) opening.u64(uint64_t(source->initial.st_size));
+  channel->send(Open,0,0,opening.data);
+  auto offer=expect(*channel,Offer);Decoder d(offer.payload);
+  auto size=d.u64(),chunk=d.u64();auto maximum=d.u32(),window=d.u32();auto compression=d.u8();
+  auto session=d.bytes(16),secret=d.bytes(32);d.end();
+  if(chunk!=original.chunk || maximum<1 || maximum>original.maximum || window<1 || window>original.window || compression>2)
+    throw Error("invalid negotiated transfer parameters");
+  if(compression!=original.compression)throw Error("server changed requested compression mode");
+  if(sending && size!=uint64_t(source->initial.st_size))throw Error("server changed upload size");
+  if(!original.automatic && original.initial>maximum)throw Error("server stream cap below requested fixed stream count");
+  Config c=original;c.maximum=maximum;c.initial=std::min(c.initial,maximum);c.window=window;
+  auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,sending,started);
+  t->manage_lanes=c.automatic;
+  t->session=std::move(session);t->secret=std::move(secret);t->source=std::move(source);
+  if(sending) sender_resume(*channel,*t);
+  else {
+    auto path=std::filesystem::path(output);auto parent=path.parent_path();if(parent.empty())parent=".";
+    t->target=std::make_unique<Target>(open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),path.filename().string(),t->g);
+    receiver_resume(*channel,*t);
+  }
+  expect(*channel,Ready,0);
+  try {
+    run_client_lanes(host,t);
+    channel->send(LanesFinished,0,0);
+    auto digest=sending?sender_finish(*channel,*t):receiver_finish(*channel,*t);
+    report(*t,digest,command);
+  } catch(const std::exception& e) {
+    t->fail(e.what());try{send_error(*channel,e.what());}catch(...){}throw;
+  }
+  return 0;
+}
+
+struct Server {
+  Config config;
+  Fd root;
+  std::mutex mutex;
+  std::map<std::string,std::shared_ptr<Transfer>> sessions;
+  std::atomic<bool> attempted_once{false},failed_once{false};
+  std::atomic<bool> finished_once{false};
+  std::atomic<uint32_t> controls{0};
+  bool once=false;
+  Server(Config c,int directory,bool single):config(std::move(c)),root(directory),once(single) {
+    if(root.get()<0)throw Error(errno_text("open server directory"));
+  }
+  void lane(std::unique_ptr<Channel>& ch,const Frame& f) {
+    require_header(f.header,Lane);Decoder d(f.payload);
+    auto id=d.bytes(16),secret=d.bytes(32);auto index=d.u32();d.end();
+    std::shared_ptr<Transfer> t;
+    {std::lock_guard<std::mutex> lock(mutex);auto found=sessions.find(hex(id.data(),id.size()));
+      if(found==sessions.end())throw Error("unknown or expired transfer session");
+      t=found->second;}
+    if(CRYPTO_memcmp(t->secret.data(),secret.data(),32)!=0)throw Error("invalid data lane secret");
+    t->add_lane(index,ch->fd());
+    try{ch->send(LaneOk,0,0);}catch(...) {t->remove_lane(ch->fd());throw;}
+    run_lane(std::move(ch),t,index,true);
+  }
+  void control(std::unique_ptr<Channel>& ch,const Frame& f) {
+    require_header(f.header,Open);Decoder d(f.payload);auto mode=d.u8();auto name=d.string(180);
+    check_leaf(name);auto chunk=d.u64();auto initial=d.u32(),maximum=d.u32(),window=d.u32();auto compression=d.u8();
+    uint64_t size=mode==1?d.u64():0;d.end();
+    if((mode!=1 && mode!=2) || initial<1 || initial>maximum || maximum>MaxLanes || maximum<1 || window<1 || window>MaxWindow || compression>2)
+      throw Error("invalid transfer negotiation");
+    if(controls.fetch_add(1)>=4) {--controls;throw Error("server has too many active transfers");}
+    struct ControlGuard {std::atomic<uint32_t>& count;~ControlGuard(){--count;}} guard{controls};
+    double started=monotonic_seconds();Config c=config;c.chunk=chunk;c.maximum=std::min(maximum,config.maximum);
+    c.initial=std::min(initial,c.maximum);c.window=std::min(window,config.window);c.compression=compression;
+    std::unique_ptr<Source> source;
+    if(mode==2) {source=std::make_unique<Source>(openat(root.get(),name.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC));size=uint64_t(source->initial.st_size);}
+    auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,mode==2,started);t->source=std::move(source);
+    if(mode==1) t->target=std::make_unique<Target>(dup(root.get()),name,t->g);
+    auto key=hex(t->session.data(),t->session.size());
+    try {
+      ch->send(Offer,0,0,offer_payload(*t).data);
+      if(t->sender)sender_resume(*ch,*t);else receiver_resume(*ch,*t);
+      {std::lock_guard<std::mutex> lock(mutex);sessions.emplace(key,t);}
+      ch->send(Ready,0,0);
+      Digest digest{};
+      wait_server_sender(*t);
+      expect(*ch,LanesFinished,0);t->closing=true;
+      if(t->sender) digest=sender_finish(*ch,*t);
+      else digest=receiver_finish(*ch,*t);
+      report(*t,digest,t->sender?"send":"receive");
+    } catch(const std::exception& e) {
+      t->fail(e.what());{std::lock_guard<std::mutex> lock(mutex);sessions.erase(key);}
+      throw;
+    }
+    {std::lock_guard<std::mutex> lock(mutex);sessions.erase(key);}
+  }
+  void connection(std::unique_ptr<Channel> ch) {
+    bool owns_once=false;
+    try {
+      auto first=ch->receive(ControlLimit);
+      if(first.header.type==Open) {
+        if(once) {
+          bool expected=false;
+          if(!attempted_once.compare_exchange_strong(expected,true))
+            throw Error("one-shot server already accepted its OPEN attempt");
+          owns_once=true;failed_once=true;
+        }
+        control(ch,first);
+        if(owns_once)failed_once=false;
+      }
+      else if(first.header.type==Lane)lane(ch,first);
+      else throw Error("expected OPEN or LANE after authentication");
+    } catch(const std::exception& e) {
+      if(ch)try{send_error(*ch,e.what());}catch(...){}
+      std::lock_guard<std::mutex> lock(output_mutex);
+      if(!config.quiet)std::cerr<<"peer connection: "<<e.what()<<"\n";
+    }
+    if(owns_once)finished_once=true;
+  }
+};
+
+int serve(const Options& options,const Config& config) {
+  if(!options.positional.empty())throw Error("serve accepts options only");
+  auto directory=options.get("dir");if(directory.empty())throw Error("serve requires --dir DIR");
+  Server server(config,open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),options.has("once"));
+  Fd listener(listen_tcp(options.get("host","127.0.0.1"),config.port));
+  if(!config.quiet)std::cerr<<"listening on "<<options.get("host","127.0.0.1")<<":"<<config.port<<"\n";
+  std::vector<std::future<void>> workers;
+  while(!server.finished_once) {
+    workers.erase(std::remove_if(workers.begin(),workers.end(),[](auto& worker) {
+      if(worker.wait_for(std::chrono::seconds(0))==std::future_status::ready){worker.get();return true;}return false;
+    }),workers.end());
+    struct pollfd pfd{listener.get(),POLLIN,0};
+    int ready=poll(&pfd,1,200);
+    if(ready<0) {if(errno==EINTR)continue;throw Error(errno_text("poll listener"));}
+    if(ready==0)continue;
+    if(workers.size()>=64) {std::this_thread::sleep_for(std::chrono::milliseconds(10));continue;}
+    try {
+      int accepted=accept4(listener.get(),nullptr,nullptr,SOCK_CLOEXEC);
+      if(accepted<0) {if(errno==EINTR)continue;throw Error(errno_text("accept connection"));}
+      workers.push_back(std::async(std::launch::async,[&server,accepted] {
+        try {auto ch=accept_channel(accepted,server.config.transport);server.connection(std::move(ch));}
+        catch(const std::exception& e) {
+          if(!server.config.quiet) {std::lock_guard<std::mutex> lock(output_mutex);std::cerr<<"authentication: "<<e.what()<<"\n";}
+        }
+      }));
+    } catch(const std::exception& e) {if(!config.quiet)std::cerr<<"accept: "<<e.what()<<"\n";}
+  }
+  listener.reset();for(auto& worker:workers)worker.get();
+  return server.once && server.failed_once.load() ? 1 : 0;
+}
+} // namespace
+
+int peer_main(const std::string& command,const Args& args) {
+  double started=monotonic_seconds();
+  auto options=parse_options(args,{"plain","once","json","quiet","help"});
+  const std::set<std::string> known={"dir","host","port","once","name","output","streams","max-streams",
+    "chunk-size","window","compression","plain","cert","key","pin","ca","token-file","timeout","json","quiet","congestion","help"};
+  for(const auto& pair:options.values)if(!known.count(pair.first))throw Error("unknown peer option --"+pair.first);
+  auto c=config(options,command=="serve");
+  if(command=="serve")return serve(options,c);
+  if(command=="send" || command=="receive")return client(command,options,c,started);
+  throw Error("unknown peer command");
+}
+} // namespace sr

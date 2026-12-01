@@ -1,0 +1,11 @@
+{
+  "purpose": "Compatibility smoke test, not a throughput benchmark",
+  "url": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/CPAL-1.0.txt",
+  "exit_code": 0,
+  "bytes": 28319,
+  "sha256": "54cef60295bdffd5d41904338632538db1f3cdcd4c5f7ea5bb021d04eef14d92",
+  "independent_sha256_matches": true,
+  "https_verification": "libcurl default CA and hostname validation enabled",
+  "ranged": true,
+  "seconds": 4.46567684
+}

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: CPAL-1.0
+#pragma once
+#include "app.hpp"
+#include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <openssl/ssl.h>
+#include <openssl/evp.h>
+
+namespace sr {
+using Bytes = std::vector<uint8_t>;
+using Digest = std::array<uint8_t,32>;
+constexpr uint64_t MaxFrame = 64ULL * 1024 * 1024 + 1024;
+struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Options {
+  std::map<std::string,std::string> values;
+  Args positional;
+  bool has(const std::string& key) const;
+  std::string get(const std::string& key, const std::string& fallback="") const;
+  uint64_t number(const std::string& key, uint64_t fallback) const;
+};
+Options parse_options(const Args& args, const std::set<std::string>& flags={});
+uint64_t parse_size(const std::string& value);
+std::string errno_text(const std::string& action);
+std::string hex(const uint8_t* data, size_t size);
+std::string hex(const Digest& digest);
+Bytes unhex(const std::string& text);
+Bytes random_bytes(size_t size);
+std::string json_escape(const std::string& text);
+double monotonic_seconds();
+
+class Fd {
+  int fd_=-1;
+public:
+  explicit Fd(int fd=-1):fd_(fd){}
+  ~Fd();
+  Fd(const Fd&)=delete; Fd& operator=(const Fd&)=delete;
+  Fd(Fd&& other) noexcept; Fd& operator=(Fd&& other) noexcept;
+  int get() const {return fd_;}
+  int release(); void reset(int fd=-1);
+};
+void pread_all(int fd, void* data, size_t size, uint64_t offset);
+void pwrite_all(int fd, const void* data, size_t size, uint64_t offset);
+void write_all_fd(int fd, const void* data, size_t size);
+void sync_parent(const std::string& path);
+bool safe_leaf(const std::string& name);
+
+class Hash {
+  EVP_MD_CTX* ctx_=nullptr;
+public:
+  Hash(); ~Hash();
+  Hash(const Hash&)=delete; Hash& operator=(const Hash&)=delete;
+  void update(const void* data, size_t size);
+  Digest finish();
+};
+Digest sha256(const void* data,size_t size);
+Digest hash_region(int fd,uint64_t offset,uint64_t size);
+
+struct Encoder {
+  Bytes data;
+  void u8(uint8_t value); void u32(uint32_t value); void u64(uint64_t value);
+  void bytes(const void* value,size_t size); void string(const std::string& value);
+};
+class Decoder {
+  const Bytes& data_; size_t pos_=0;
+  void need(size_t size) const;
+public:
+  explicit Decoder(const Bytes& data):data_(data){}
+  uint8_t u8(); uint32_t u32(); uint64_t u64();
+  Bytes bytes(size_t size); std::string string(size_t limit=4096);
+  void end() const; size_t remaining() const {return data_.size()-pos_;}
+};
+
+struct Header {uint8_t type=0; uint16_t flags=0; uint64_t id=0,offset=0,length=0;};
+struct Frame {Header header; Bytes payload;};
+struct TransportOptions {
+  bool plain=false;
+  std::string token, cert, key, pin, ca, congestion;
+  int timeout=60;
+};
+TransportOptions transport_options(const Options& options, bool server);
+class Channel {
+  Fd fd_; SSL_CTX* ctx_=nullptr; SSL* ssl_=nullptr;
+  int timeout_=60;
+  double absolute_deadline_=0;
+  double io_deadline() const;
+  void wait_io(short events,double deadline);
+public:
+  explicit Channel(int fd);
+  ~Channel();
+  Channel(const Channel&)=delete; Channel& operator=(const Channel&)=delete;
+  int fd() const {return fd_.get();}
+  bool encrypted() const {return ssl_!=nullptr;}
+  void set_timeout(int seconds) {timeout_=seconds;}
+  void set_deadline(double deadline) {absolute_deadline_=deadline;}
+  void setup_tls(const TransportOptions& options,bool server,const std::string& host="");
+  void write(const void* data,size_t size);
+  void read(void* data,size_t size);
+  void send_header(const Header& h);
+  Header receive_header(uint64_t limit=MaxFrame);
+  Bytes receive_payload(const Header& h,uint64_t limit=MaxFrame);
+  void send(uint8_t type,uint64_t id,uint64_t offset,const Bytes& payload={},uint16_t flags=0);
+  Frame receive(uint64_t limit=MaxFrame);
+  void shutdown();
+};
+int listen_tcp(const std::string& host,uint16_t port);
+std::unique_ptr<Channel> connect_channel(const std::string& host,uint16_t port,const TransportOptions& options);
+std::unique_ptr<Channel> accept_channel(int socket,const TransportOptions& options);
+void send_error(Channel& channel,const std::string& message);
+}
