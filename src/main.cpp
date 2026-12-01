@@ -37,7 +37,7 @@ Performance:
   --window 8                 Peer shards per pipeline batch
   --compression auto|off|on  Peer Zstandard selection
   --congestion NAME          Peer per-socket Linux TCP algorithm
-  --transport tcp|auto|quic  Peer transport (default tcp). auto tries QUIC and
+  --transport tcp|auto|quic  Peer transport (default tcp; QUIC experimental). auto tries QUIC and
                              falls back to TCP; quic requires it. A server
                              listens for QUIC only with auto or quic.
   --timeout SECONDS          Operation timeout (default 60)

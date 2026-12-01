@@ -172,22 +172,20 @@ reuse. See [HTTP behavior](docs/HTTP.md).
 
 ## Measured results
 
-**Over a real transatlantic internet link (US to Germany), Shard Rush pulled a
-new 256 MiB file 3.98× faster than scp and 3.75× faster than rsync**: 5.4 s
-against 21.6 s and 20.4 s, using 8 encrypted parallel streams. All 66 transfers
-in that run passed SHA-256 verification. Shard Rush paid for a fresh TLS
-handshake in each run. scp and rsync reused an already-authenticated SSH
-connection.
+**Over a real transatlantic internet link (US to Germany), Shard Rush 0.3.0
+pulled a new 256 MiB file 4.8× faster than rsync and 5.1× faster than scp**:
+4.27 s against 20.64 s and 21.75 s, using 8 encrypted parallel streams. The
+default `--streams auto` took 6.33 s (3.3× faster than rsync) and pushed in
+the other direction 1.57× faster than rsync. Shard Rush paid for a fresh TLS
+handshake in each run; scp and rsync reused an authenticated SSH connection.
 
-The same run also shows where SRP/2 is behind. With the default
-`--streams auto`, the pull took 8.7 s, about 2.3× faster than rsync but 61%
-slower than fixed 8 streams. Pushes from the US were limited by that host's
-upstream; the best Shard Rush push was 1.25× faster than rsync. For small
-revisions and sparse images, rsync was 1.7–2.8× faster, because SRP/2 sends
-more basis-signature data. A 137-byte insertion sent 6.1 MB with SRP/2
-against 0.18 MB with rsync. The [real-network benchmark report](BENCHMARK.md)
-has every result, including a VPN path where every tool hit the same
-throughput ceiling on new files.
+With the previous file at the receiver, 0.3.0 pushed 1 MiB of scattered edits
+1.39× faster than rsync, a 137-byte insertion 1.34× faster, and a sparse image
+1.2× faster. rsync stayed 1.17× faster for pulled edits and still sends fewer
+bytes for edits (1.23 MB against 1.79 MB). Medians of three runs; every TCP
+transfer passed SHA-256 verification. The [real-network benchmark
+report](BENCHMARK.md) has every result, the 0.2.0 comparison, and the
+experimental QUIC transport, whose uploads failed on this path.
 
 In single-host lab measurements, a 96 MiB revision with scattered edits took
 **0.310 s** versus **8.089 s**
@@ -225,7 +223,7 @@ shardrush send ./model.gguf RECEIVER_IP \
 | `--compression auto` | Sample before selecting Zstandard for a peer shard |
 | `--compression off` | Useful for already-compressed media, archives and many models |
 | `--congestion NAME` | Select an available Linux TCP algorithm per peer socket |
-| `--transport tcp\|auto\|quic` | Peer transport, default `tcp`. QUIC needs OpenSSL 3.5 on both ends and is slower than TCP on long paths today ([details](docs/SRP2.md#quic-transport-optional)) |
+| `--transport tcp\|auto\|quic` | Peer transport, default `tcp`. Experimental: QUIC needs OpenSSL 3.5 on both ends, is slower than TCP on long paths, and long-path uploads currently fail ([details](docs/SRP2.md#quic-transport-optional-experimental)) |
 | `--timeout SECONDS` | Bound operation stalls |
 | `--json` | Machine-readable final metrics on stdout |
 | `--quiet` | Suppress progress output |

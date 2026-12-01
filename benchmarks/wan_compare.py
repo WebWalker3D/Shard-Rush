@@ -122,6 +122,9 @@ class Bench:
             self.ssh_timed = ['-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'BatchMode=yes',
                               *self.remote.extra]
         self.binaries = {'srp1': Path(args.v1).resolve(), 'srp2': Path(args.v2).resolve()}
+        if args.v3:
+            # srp3 runs 0.3.0 over TCP; srp3q runs the same binary over QUIC.
+            self.binaries['srp3'] = Path(args.v3).resolve()
         self.trial_number = 0
         self.records = []
 
@@ -193,10 +196,11 @@ class Bench:
             else:
                 (local_run / dest_name).write_bytes(self.fixtures[basis_name]['path'].read_bytes())
         server = None
-        if family in ('srp1', 'srp2'):
+        version = 'srp3' if family in ('srp3', 'srp3q') else family
+        if version in ('srp1', 'srp2', 'srp3'):
             serve_dir = remote_run if direction == 'push' else 'src'
-            server_basis = f'src/{basis_name}' if (family == 'srp2' and basis_name and direction == 'push') else None
-            server = self.start_server_marked(family, serve_dir, server_basis, tid)
+            server_basis = f'src/{basis_name}' if (version != 'srp1' and basis_name and direction == 'push') else None
+            server = self.start_server_marked(version, serve_dir, server_basis, tid)
 
         local_file = meta['path']
         remote_spec = f'{r.target}:{r.directory}'
@@ -218,18 +222,20 @@ class Bench:
                 cmd = ['rsync', *flags, '-e', shlex.join(['ssh', *self.ssh_timed]), f'{remote_spec}/src/{source_name}',
                        str(local_run / dest_name)]
         else:
-            binary = str(self.binaries[family])
+            binary = str(self.binaries[version])
             common = ['--port', str(a.port), '--token-file', str(self.token), '--pin', self.pin,
                       '--streams', streams or 'auto',
                       '--json', '--quiet', '--timeout', '120']
-            if family == 'srp2':
+            if version != 'srp1':
                 common += ['--protocol', '2']  # 0.1.0 predates the flag and only speaks SRP/1
+            if family == 'srp3q':
+                common += ['--transport', 'quic']
             if direction == 'push':
                 cmd = [binary, 'send', str(local_file), r.host, '--name', dest_name, *common]
             else:
                 cmd = [binary, 'receive', r.host, source_name, '--output', str(local_run / dest_name),
                        *common]
-                if family == 'srp2' and basis_name:
+                if version != 'srp1' and basis_name:
                     cmd += ['--basis', str(self.fixtures[basis_name]['path'])]
 
         started = time.perf_counter()
@@ -252,7 +258,7 @@ class Bench:
                 blocks = (local_run / dest_name).stat().st_blocks * 512
             record['verified'] = got == meta['sha256']
             record['allocated_bytes'] = blocks
-            if family in ('srp1', 'srp2'):
+            if version in ('srp1', 'srp2', 'srp3'):
                 try:
                     record['shardrush'] = json.loads(proc.stdout.strip().splitlines()[-1])
                 except (ValueError, IndexError):
@@ -277,6 +283,7 @@ class Bench:
         out = []
         for arg in cmd:
             arg = arg.replace(target, 'user@REMOTE').replace(host, 'REMOTE').replace(str(self.work), 'WORK')
+            arg = re.sub(r'UserKnownHostsFile=\S+', 'UserKnownHostsFile=WORK/known_hosts', arg)
             out.append(Path(arg).name if arg.startswith('/') else arg)
         return out
 
@@ -287,6 +294,8 @@ class Bench:
                f'--token-file creds/token')
         if basis:
             cmd += f' --basis {basis}'
+        if version == 'srp3':
+            cmd += ' --transport auto'  # TCP and QUIC listeners; TCP clients are unaffected
         proc = self.remote.popen(cmd)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -299,7 +308,7 @@ class Bench:
 
     def stop_server(self, proc, tid):
         # `env` execs into timeout, so match the timeout process's parent cmdline via its env var.
-        self.remote.run(f"for p in $(pgrep -u $(id -u) -f 'bin/srp[12] serve'); do "
+        self.remote.run(f"for p in $(pgrep -u $(id -u) -f 'bin/srp[123] serve'); do "
                         f"tr '\\0' '\\n' < /proc/$p/environ 2>/dev/null | grep -qx 'SRBENCH_TRIAL={tid}' "
                         f"&& kill $p; done; true", check=False)
         try:
@@ -315,6 +324,17 @@ MATRIX = {
     ('edit', 'pull'): ['scp', 'rsync', 'srp2:auto'],
     ('shift', 'push'): ['rsync', 'srp2:auto'],
     ('sparse', 'push'): ['rsync', 'srp2:auto'],
+}
+
+
+# 0.3.0 against 0.2.0 and the established tools on the same path.
+MATRIX_V3 = {
+    ('fresh', 'push'): ['scp', 'rsync', 'srp2:auto', 'srp2:8', 'srp3:auto', 'srp3:8', 'srp3q:auto'],
+    ('fresh', 'pull'): ['scp', 'rsync', 'srp2:auto', 'srp2:8', 'srp3:auto', 'srp3:8', 'srp3q:auto'],
+    ('edit', 'push'): ['rsync', 'srp2:auto', 'srp3:auto', 'srp3q:auto'],
+    ('edit', 'pull'): ['rsync', 'srp2:auto', 'srp3:auto', 'srp3q:auto'],
+    ('shift', 'push'): ['rsync', 'srp2:auto', 'srp3:auto', 'srp3q:auto'],
+    ('sparse', 'push'): ['rsync', 'srp2:auto', 'srp3:auto'],
 }
 
 
@@ -337,7 +357,9 @@ def main():
     p.add_argument('--remote', required=True, help='user@host reachable by SSH and on --port')
     p.add_argument('--remote-dir', default='shardrush-bench')
     p.add_argument('--v1', required=True)
-    p.add_argument('--v2', default=str(ROOT / 'build' / 'shardrush'))
+    p.add_argument('--v2', required=True, help='Shard Rush 0.2.0 executable')
+    p.add_argument('--v3', help='Shard Rush 0.3.0 executable (adds srp3 and srp3q tools)')
+    p.add_argument('--matrix', choices=('v2', 'v3'), default='v2')
     p.add_argument('--size-mib', type=int, default=128)
     p.add_argument('--sparse-mib', type=int, default=1024)
     p.add_argument('--reps', type=int, default=3)
@@ -352,7 +374,7 @@ def main():
 
     bench = Bench(args)
     bench.prepare()
-    matrix = MATRIX
+    matrix = MATRIX_V3 if args.matrix == 'v3' else MATRIX
     if args.only:
         keep = {tuple(k.split(':')) for k in args.only.split(',')}
         matrix = {k: v for k, v in MATRIX.items() if k in keep}

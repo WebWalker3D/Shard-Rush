@@ -5,15 +5,62 @@ between real machines on real networks. The earlier
 [SRP/2 benchmark report](docs/SRP2-BENCHMARKS.md) used a single host with a
 shaped loopback relay instead.
 
-Raw results: [internet path](benchmarks/results/wan/v100-to-fsn-internet.json) ·
-[VPN path](benchmarks/results/wan/vm130-openvpn.json) ·
+Raw results: [0.3.0 internet path](benchmarks/results/wan/v100-to-fsn-0.3.0.json) ·
+[0.2.0 internet path](benchmarks/results/wan/v100-to-fsn-internet.json) ·
+[0.2.0 VPN path](benchmarks/results/wan/vm130-openvpn.json) ·
 Harness: [`benchmarks/wan_compare.py`](benchmarks/wan_compare.py)
 
-All 132 transfers were timed and then checked separately with SHA-256 and
-length at the destination. 131 passed. One SRP/2 transfer aborted, and no file
-was committed for it (see [Failures](#failures)).
+## Shard Rush 0.3.0, internet path
 
-## Summary
+Same endpoints and method as [path A](#path-a-internet-us-cloud-host--german-dedicated-server)
+below: a US cloud host and a German dedicated server over the public internet,
+256 MiB files, the median of three runs with the range in brackets. "Push"
+means US to Germany. Every run of 0.3.0 over TCP, 0.2.0, scp and rsync passed
+an independent SHA-256 check; 84 of 87 runs passed in all (see QUIC below).
+
+| Workload | scp | rsync | 0.2.0 auto | 0.3.0 auto | 0.3.0, 8 streams |
+|---|---:|---:|---:|---:|---:|
+| New file, pull | 21.75 | 20.64 | 8.76 | 6.33 (6.29–6.34) | **4.27** (4.23–14.38) |
+| New file, push | 26.31 | 23.14 | 17.67 | **14.72** (12.44–17.34) | 16.04 |
+| 1 MiB of scattered edits, push | — | 2.54 | 4.03 | **1.83** (1.80–1.87) | — |
+| 1 MiB of scattered edits, pull | — | **2.60** | 4.29 | 3.04 (2.87–3.06) | — |
+| 137 bytes inserted, push | — | 2.10 | 4.78 | **1.57** (1.56–1.57) | — |
+| 1 GiB sparse image, push | — | 4.51 (2.88–13.48) | 5.27 | **3.76** (3.75–5.51) | — |
+
+All times are in seconds. Against the same path's fastest established tool:
+
+- **New files:** 8 streams pulled **4.8× faster than rsync** (4.27 s against
+  20.64 s) and 5.1× faster than scp. Automatic mode pulled 3.3× faster than
+  rsync, up from 2.4× in 0.2.0, and pushed 1.57× faster.
+- **Revisions:** 0.3.0 beat rsync on pushed edits (1.39×), the insertion
+  (1.34×) and the sparse image (1.20× by median). rsync stayed 1.17× faster on
+  pulled edits.
+- **Bytes on the wire:** the insertion sent 0.37 MB, down from 6.13 MB in
+  0.2.0 (rsync: 0.18 MB). Scattered edits sent 1.79 MB (rsync: 1.23 MB).
+
+The link's own ceiling, measured with plain parallel TCP streams, was about
+99 MiB/s toward the US and 32 MiB/s toward Germany. The best pull reached about
+60 MiB/s and the best push about 17 MiB/s, so pushes still leave the most room.
+
+**QUIC (experimental).** With `--transport quic` (OpenSSL 3.5), pulls took
+6.91 s, pushed edits 4.97 s, pulled edits 3.44 s and the insertion 1.75 s, all
+verified. All three new-file pushes failed after about 125 s with a QUIC
+protocol shutdown, and no file was published. TCP stays the default.
+
+## Changes in 0.3.0 that these runs measure
+
+- Automatic stream control measures kernel TCP byte counts, doubles lanes per
+  step, and sizes work grants so lanes added later still find work.
+- Content-anchored basis tiles of about 16 KiB match across shard edges, are
+  advertised once per transfer, and pipeline behind each grant.
+- Sessions open in one round trip, and the first lanes connect alongside the
+  control connection.
+
+## 0.2.0 summary
+
+The 0.2.0 runs below (paths A and B) timed 132 transfers and checked each with
+SHA-256 and length at the destination. 131 passed. One SRP/2 transfer aborted,
+and no file was committed for it (see [Failures](#failures)).
 
 - **New files over the internet:** SRP/2 with 8 streams pulled 256 MiB in
   **5.4 s**, against 20.4 s for rsync and 21.6 s for scp: **3.75×** faster
@@ -121,7 +168,9 @@ capacity, and the volume difference cost little time.
   framing.
 - **Caveats.** Page cache was not controlled. Both paths carried other
   traffic. The internet client was a shared, busy cloud host. The executables
-  were built from commit `c97ba60` (0.2.0) and `5daafeb` (0.1.0).
+  were built from commit `c97ba60` (0.2.0) and `5daafeb` (0.1.0). The 0.3.0
+  run used commit `80f8ce7` built on Ubuntu 24.04 with OpenSSL 3.5.4 and
+  libcurl linked statically, so both hosts ran the same QUIC-capable binary.
 
 ## Failures
 
