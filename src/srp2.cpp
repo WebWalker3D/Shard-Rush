@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -23,7 +24,7 @@ constexpr uint64_t HeaderSize = 32;
 // Content-anchored basis tiles: smaller tiles, cut from content that precedes
 // each region so both peers find the same boundaries regardless of shard edges.
 constexpr uint32_t AMinTile = 8 * KiB, AMaxTile = 64 * KiB, AMask = 0x1fff;
-constexpr uint64_t Lookback = 2 * AMaxTile, Margin = 4 * 1024 * KiB;
+constexpr uint64_t Lookback = 2 * AMaxTile, Margin = 1024 * KiB;
 constexpr uint32_t KeySize = 12, TileRecord = 2 + KeySize, WindowHeader = 12;
 
 enum Kind : uint8_t { Raw, Zstd, Zero, Copy, FromBasis, BasisRange };
@@ -49,10 +50,56 @@ struct TileKeyHash {
 struct Catalog {
   std::vector<Range> ranges;
   std::map<Digest, uint32_t> by_digest;
-  // Anchored mode: sender side maps tiles to basis offsets; receiver side keeps
-  // the advertised basis spans that BASIS_RANGE references must stay inside.
-  std::unordered_map<TileKey, uint64_t, TileKeyHash> tiles;
-  std::vector<std::pair<uint64_t, uint64_t>> spans;
+};
+
+// Disjoint, merged half-open byte ranges.
+class Intervals {
+  std::map<uint64_t, uint64_t> spans_;
+public:
+  void add(uint64_t low, uint64_t high) {
+    if (low >= high) return;
+    auto it = spans_.upper_bound(low);
+    if (it != spans_.begin()) {
+      auto previous = std::prev(it);
+      if (previous->second >= low) {
+        low = previous->first;
+        high = std::max(high, previous->second);
+        it = spans_.erase(previous);
+      }
+    }
+    while (it != spans_.end() && it->first <= high) {
+      high = std::max(high, it->second);
+      it = spans_.erase(it);
+    }
+    spans_[low] = high;
+  }
+  bool contains(uint64_t low, uint64_t high) const {
+    auto it = spans_.upper_bound(low);
+    if (it == spans_.begin()) return false;
+    return std::prev(it)->second >= high;
+  }
+  std::vector<std::pair<uint64_t, uint64_t>> missing(uint64_t low, uint64_t high) const {
+    std::vector<std::pair<uint64_t, uint64_t>> gaps;
+    uint64_t position = low;
+    auto it = spans_.upper_bound(low);
+    if (it != spans_.begin()) position = std::max(position, std::prev(it)->second);
+    for (; it != spans_.end() && it->first < high && position < high; ++it) {
+      if (it->first > position) gaps.push_back({position, it->first});
+      position = std::max(position, it->second);
+    }
+    if (position < high) gaps.push_back({position, high});
+    return gaps;
+  }
+  std::vector<std::pair<uint64_t, uint64_t>> ranges() const {return {spans_.begin(), spans_.end()};}
+  void erase_below(uint64_t limit) {
+    for (auto it = spans_.begin(); it != spans_.end() && it->first < limit;) {
+      if (it->second <= limit) {it = spans_.erase(it); continue;}
+      auto high = it->second;
+      spans_.erase(it);
+      spans_[limit] = high;
+      break;
+    }
+  }
 };
 
 void validate_grant(const std::vector<Piece>& grant, uint8_t compression) {
@@ -156,76 +203,114 @@ uint64_t file_size(int fd, const char* what) {
 }
 
 uint64_t tiles_limit(const std::vector<Piece>& grant) {
+  // Every window holds at least one record, so headers never outnumber records.
   uint64_t limit = 4;
   for (const auto& piece : grant)
-    limit += WindowHeader + uint64_t(TileRecord) * ((piece.length + 2 * Margin + AMaxTile) / AMinTile + 2);
+    limit += uint64_t(TileRecord + WindowHeader) * ((piece.length + 2 * Margin + 2 * AMaxTile) / AMinTile + 2);
   return limit;
 }
 
-// Receiver: advertise anchored tiles for each granted range plus a margin, so
-// content shifted across shard edges, or by up to the margin, can be matched.
-void advertise_tiles(Channel& ch, int fd, const std::vector<Piece>& grant, Catalog& catalog, Stats& stats) {
+struct Tile {
+  uint64_t offset;
+  uint32_t length;
+  TileKey key;
+};
+// Shared by every lane of one transfer. Receivers hash each basis region once
+// and advertise each margin tile once; senders pool tiles from every lane.
+struct AnchorState {
+  std::mutex mutex;
+  std::map<uint64_t, Tile> scanned;             // receiver: tiles by basis offset
+  Intervals scanned_starts, advertised_starts;  // receiver: tile-start ranges
+  Intervals valid;                              // receiver: BASIS_RANGE may read here
+  std::map<uint32_t, Intervals> lane_starts;    // receiver: starts sent on each lane
+  std::unordered_map<TileKey, uint64_t, TileKeyHash> tiles;  // sender: tile -> basis offset
+};
+
+uint64_t advertise_anchored(Channel& ch, int fd, const std::vector<Piece>& grant, AnchorState& st,
+                            uint32_t lane, uint64_t frontier) {
   const auto size = file_size(fd, "basis");
-  std::vector<std::pair<uint64_t, uint64_t>> wanted;
-  for (const auto& piece : grant) {
-    const uint64_t low = piece.offset > Margin ? piece.offset - Margin : 0;
-    const uint64_t high = std::min(size, piece.offset + piece.length + Margin);
-    if (low < high) wanted.push_back({low, high});
-  }
-  std::sort(wanted.begin(), wanted.end());
-  std::vector<std::pair<uint64_t, uint64_t>> merged;
-  for (const auto& span : wanted) {
-    if (!merged.empty() && span.first <= merged.back().second)
-      merged.back().second = std::max(merged.back().second, span.second);
-    else merged.push_back(span);
+  std::vector<Tile> chosen;
+  {
+    std::lock_guard<std::mutex> lock(st.mutex);
+    // Later grants never reach further back than their margin.
+    const uint64_t keep = frontier > Margin + Lookback ? frontier - Margin - Lookback : 0;
+    if (keep) {
+      st.scanned.erase(st.scanned.begin(), st.scanned.lower_bound(keep));
+      st.scanned_starts.erase_below(keep);
+      st.advertised_starts.erase_below(keep);
+      for (auto& entry : st.lane_starts) entry.second.erase_below(keep);
+    }
+    auto& mine = st.lane_starts[lane];
+    Intervals wanted;
+    for (const auto& piece : grant) {
+      if (piece.offset >= size) continue;
+      // Tiles overlapping this lane's own shards go to this lane even if another
+      // lane carried them, so the sender never waits on another connection.
+      const uint64_t own_low = piece.offset > AMaxTile ? piece.offset - AMaxTile : 0;
+      for (const auto& [a, b] : mine.missing(own_low, std::min(size, piece.offset + piece.length)))
+        wanted.add(a, b);
+      // Margin tiles serve shifted content and are sent once per transfer.
+      const uint64_t low = piece.offset > Margin ? piece.offset - Margin : 0;
+      const uint64_t high = std::min(size, piece.offset + piece.length + Margin);
+      for (const auto& [a, b] : st.advertised_starts.missing(low, high))
+        for (const auto& [c, d] : mine.missing(a, b)) wanted.add(c, d);
+    }
+    for (const auto& [a, b] : wanted.ranges()) {
+      for (const auto& [g0, g1] : st.scanned_starts.missing(a, b)) {
+        TileScanner scanner(fd, g0 > Lookback ? g0 - Lookback : 0, size);
+        uint64_t offset;
+        uint32_t length;
+        const uint8_t* data;
+        while (scanner.next(offset, length, data) && offset < g1)
+          if (offset >= g0) st.scanned.emplace(offset, Tile{offset, length, tile_key(data, length)});
+        st.scanned_starts.add(g0, g1);
+      }
+      for (auto it = st.scanned.lower_bound(a); it != st.scanned.end() && it->first < b; ++it)
+        chosen.push_back(it->second);
+      mine.add(a, b);
+      st.advertised_starts.add(a, b);
+    }
+    // Valid before the frame leaves, so any recipe that uses these tiles passes.
+    for (const auto& tile : chosen) st.valid.add(tile.offset, tile.offset + tile.length);
   }
   Encoder windows;
   uint32_t count = 0;
-  for (const auto& [low, high] : merged) {
-    TileScanner scanner(fd, low > Lookback ? low - Lookback : 0, size);
-    Encoder records;
-    uint32_t tiles = 0;
-    uint64_t first = 0, last = 0, offset;
-    uint32_t length;
-    const uint8_t* data;
-    while (scanner.next(offset, length, data) && offset < high) {
-      if (offset < low) continue;
-      if (!tiles) first = offset;
-      const auto key = tile_key(data, length);
-      records.u8(uint8_t((length - 1) >> 8));
-      records.u8(uint8_t(length - 1));
-      records.bytes(key.digest.data(), key.digest.size());
-      last = offset + length;
-      ++tiles;
+  for (size_t i = 0; i < chosen.size();) {
+    size_t j = i + 1;
+    while (j < chosen.size() && chosen[j].offset == chosen[j - 1].offset + chosen[j - 1].length) ++j;
+    windows.u64(chosen[i].offset);
+    windows.u32(uint32_t(j - i));
+    for (size_t k = i; k < j; ++k) {
+      const auto length = chosen[k].length - 1;
+      windows.u8(uint8_t(length >> 8));
+      windows.u8(uint8_t(length));
+      windows.bytes(chosen[k].key.digest.data(), KeySize);
     }
-    if (!tiles) continue;
-    windows.u64(first);
-    windows.u32(tiles);
-    windows.bytes(records.data.data(), records.data.size());
-    catalog.spans.push_back({first, last});
     ++count;
+    i = j;
   }
   Encoder frame;
   frame.u32(count);
   frame.bytes(windows.data.data(), windows.data.size());
   if (frame.data.size() > tiles_limit(grant)) throw Error("SRP/2 tile advertisement exceeds its bound");
   ch.send(Tiles, grant.front().id, grant.front().offset, frame.data);
-  stats.wire_bytes += HeaderSize + frame.data.size();
+  return HeaderSize + frame.data.size();
 }
 
-void read_tiles(Channel& ch, const std::vector<Piece>& grant, Catalog& catalog, Stats& stats) {
+void read_anchored(Channel& ch, const std::vector<Piece>& grant, AnchorState& st, Stats& stats) {
   const auto limit = tiles_limit(grant);
   auto header = expect_header(ch, Tiles, grant.front(), limit);
   auto bytes = ch.receive_payload(header, limit);
   Decoder d(bytes);
   const auto count = d.u32();
-  if (count > grant.size()) throw Error("invalid SRP/2 tile window count");
-  uint64_t previous_end = 0;
+  std::lock_guard<std::mutex> lock(st.mutex);
+  uint64_t previous_start = 0;
   for (uint32_t w = 0; w < count; ++w) {
     const auto start = d.u64();
     const auto tiles = d.u32();
-    if (!tiles || start < previous_end || tiles > d.remaining() / TileRecord)
+    if (!tiles || start < previous_start || tiles > d.remaining() / TileRecord)
       throw Error("invalid SRP/2 tile window");
+    previous_start = start;
     uint64_t position = start;
     for (uint32_t i = 0; i < tiles; ++i) {
       const uint32_t high = d.u8(), low = d.u8();
@@ -233,13 +318,18 @@ void read_tiles(Channel& ch, const std::vector<Piece>& grant, Catalog& catalog, 
       auto value = d.bytes(KeySize);
       TileKey key{{}, length};
       std::copy(value.begin(), value.end(), key.digest.begin());
-      catalog.tiles.emplace(key, position);
+      st.tiles.emplace(key, position);
       if (position > std::numeric_limits<uint64_t>::max() - length) throw Error("invalid SRP/2 tile offset");
       position += length;
     }
-    previous_end = position;
   }
   d.end();
+  // Bound sender memory on very large files: forget tiles far behind this grant.
+  if (st.tiles.size() > (1u << 20)) {
+    const uint64_t floor = grant.front().offset > 4 * Margin ? grant.front().offset - 4 * Margin : 0;
+    for (auto it = st.tiles.begin(); it != st.tiles.end();)
+      it = it->second < floor ? st.tiles.erase(it) : std::next(it);
+  }
   stats.wire_bytes += HeaderSize + bytes.size();
 }
 
@@ -394,7 +484,7 @@ std::vector<Op> make_recipe(int fd, const std::vector<Piece>& grant, uint32_t in
 // Sender, anchored mode: cut tiles from content before the shard so boundaries
 // agree with the receiver's, and clip tiles that cross either shard edge.
 std::vector<Op> make_anchored_recipe(int fd, uint64_t size, const std::vector<Piece>& grant, uint32_t index,
-                                     const Bytes& raw, const Catalog& catalog, EncoderState& state) {
+                                     const Bytes& raw, AnchorState& anchors, EncoderState& state) {
   const auto& piece = grant[index];
   const uint64_t start = piece.offset, end = piece.offset + piece.length;
   std::vector<Op> ops;
@@ -413,9 +503,11 @@ std::vector<Op> make_anchored_recipe(int fd, uint64_t size, const std::vector<Pi
     Op op{Raw, segment};
     const auto sample = whole ? fingerprint(raw.data() + p, segment) : 1;
     if (whole && !sample && zero_span(raw.data() + p, segment)) op.kind = Zero;
-    if (op.kind == Raw && !catalog.tiles.empty()) {
-      auto it = catalog.tiles.find(tile_key(data, length));
-      if (it != catalog.tiles.end()) {
+    if (op.kind == Raw) {
+      const auto key = tile_key(data, length);
+      std::lock_guard<std::mutex> lock(anchors.mutex);
+      auto it = anchors.tiles.find(key);
+      if (it != anchors.tiles.end()) {
         const uint64_t at = it->second + (low - offset);
         op = {BasisRange, segment, uint32_t(at >> 32), uint32_t(at)};
       }
@@ -504,7 +596,9 @@ void send_recipe(Channel& ch, const Piece& piece, const Bytes& raw, std::vector<
 }
 
 std::vector<Op> read_descriptors(Channel& ch, const Header& header, const std::vector<Piece>& grant,
-                                 uint32_t index, const Catalog& catalog, uint8_t compression, bool anchored) {
+                                 uint32_t index, const Catalog& catalog, uint8_t compression,
+                                 AnchorState* anchors) {
+  const bool anchored = anchors != nullptr;
   const auto& piece = grant[index];
   if (header.length < 4 + DescriptorSize + 32) throw Error("truncated SRP/2 recipe");
   Bytes count_bytes(4);
@@ -546,10 +640,9 @@ std::vector<Op> read_descriptors(Channel& ch, const Header& header, const std::v
       case BasisRange: {
         // References must stay inside a span this receiver advertised for the batch.
         const auto at = range_offset(op);
-        const bool inside = std::any_of(catalog.spans.begin(), catalog.spans.end(), [&](const auto& span) {
-          return at >= span.first && at <= span.second && op.length <= span.second - at;
-        });
-        if (!inside) throw Error("invalid SRP/2 basis range");
+        std::lock_guard<std::mutex> lock(anchors->mutex);
+        if (at > std::numeric_limits<uint64_t>::max() - op.length || !anchors->valid.contains(at, at + op.length))
+          throw Error("invalid SRP/2 basis range");
         break;
       }
     }
@@ -646,16 +739,26 @@ bool wholly_sparse(int fd, const Piece& piece) {
 }
 } // namespace
 
+struct Anchors {
+  AnchorState state;
+};
+
+std::shared_ptr<Anchors> make_anchors() {return std::make_shared<Anchors>();}
+
+uint64_t advertise(Channel& ch, int basis_fd, const std::vector<Piece>& grant, Anchors& anchors,
+                   uint32_t lane, uint64_t frontier) {
+  validate_grant(grant, 0);
+  return advertise_anchored(ch, basis_fd, grant, anchors.state, lane, frontier);
+}
+
 Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t compression, bool use_basis,
-                  bool anchored) {
+                  Anchors* anchors) {
   validate_grant(grant, compression);
-  anchored = anchored && use_basis;
+  AnchorState* anchored = use_basis && anchors ? &anchors->state : nullptr;
   Result result;
   Catalog catalog;
-  if (use_basis) {
-    if (anchored) read_tiles(ch, grant, catalog, result.stats);
-    else read_basis(ch, grant, catalog, result.stats);
-  }
+  if (anchored) read_anchored(ch, grant, *anchored, result.stats);
+  else if (use_basis) read_basis(ch, grant, catalog, result.stats);
   const uint64_t size = anchored ? file_size(fd, "source") : 0;
   EncoderState state;
   Bytes raw;
@@ -670,7 +773,7 @@ Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t 
     }
     raw.resize(piece.length);
     pread_all(fd, raw.data(), raw.size(), piece.offset);
-    auto ops = anchored ? make_anchored_recipe(fd, size, grant, index, raw, catalog, state)
+    auto ops = anchored ? make_anchored_recipe(fd, size, grant, index, raw, *anchored, state)
                         : make_recipe(fd, grant, index, raw, catalog, use_basis, state);
     auto digest = ops.size() == 1 && ops.front().kind == Zero ?
       zero_digest(uint32_t(piece.length)) : sha256(raw.data(), raw.size());
@@ -680,16 +783,14 @@ Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t 
   return result;
 }
 
+// In anchored mode the caller already sent this grant's TILES frame with advertise().
 Result receive_batch(Channel& ch, int fd, int basis_fd, const std::vector<Piece>& grant,
-                     uint8_t compression, bool use_basis, bool anchored) {
+                     uint8_t compression, bool use_basis, Anchors* anchors) {
   validate_grant(grant, compression);
-  anchored = anchored && use_basis;
+  AnchorState* anchored = use_basis && anchors ? &anchors->state : nullptr;
   Result result;
   Catalog catalog;
-  if (use_basis) {
-    if (anchored) advertise_tiles(ch, basis_fd, grant, catalog, result.stats);
-    else advertise_basis(ch, basis_fd, grant, catalog, result.stats);
-  }
+  if (use_basis && !anchored) advertise_basis(ch, basis_fd, grant, catalog, result.stats);
   DecoderState state;
   for (uint32_t index = 0; index < grant.size(); ++index) {
     const auto& piece = grant[index];

@@ -46,19 +46,25 @@ or a missed boundary can lead to more literal bytes.
 ## Anchored tile windows (type 44)
 
 Peers use this frame instead of type 42 only after negotiating anchored tiles
-(see [SRP/2](SRP2.md)). The receiver sends one frame per grant, before the
-first recipe. Its header carries the first granted shard's id and offset, with
-flags zero. The payload is a u32 window count, then for each window a u64
-basis offset of its first tile, a u32 tile count, and that many 14-byte
-records. A record holds the tile length minus one as a u16, followed by the
-first 12 bytes of the tile's SHA-256. Tiles in a window are contiguous from the
-window offset. Windows appear in increasing, non-overlapping order, and there
-are at most as many windows as granted shards.
+(see [SRP/2](SRP2.md)). The receiver sends exactly one frame per nonempty
+grant, immediately after that grant's BATCH frame, so the sender reads it
+before the grant's first recipe without waiting a round trip. Its header
+carries the first granted shard's id and offset, with flags zero. The payload
+is a u32 window count, then for each window a u64 basis offset of its first
+tile, a u32 tile count, and that many 14-byte records. A record holds the tile
+length minus one as a u16, followed by the first 12 bytes of the tile's
+SHA-256. Tiles in a window are contiguous from the window offset. Window
+offsets never decrease. A frame may contain no windows.
 
-The reference receiver forms one span per granted shard: the shard's range
-extended by 4 MiB on each side and clipped to the basis file. Overlapping
-spans merge. For each span it advertises every tile that starts inside the
-span. Tile boundaries come from the Gear hash described above with different
+Advertisements accumulate for the whole transfer. A BASIS_RANGE operation may
+read any range inside a tile that the receiver advertised on any lane before
+that recipe arrived. The sender may use tiles received on any of its lanes.
+
+The reference receiver advertises, for each granted shard, every tile that
+starts between 65536 bytes before the shard and the shard's end, unless it
+already sent that tile on the same lane. It also advertises tiles starting
+within 1 MiB on each side of the shard that it has not sent on any lane. Each
+basis region is hashed once per transfer. Tile boundaries come from the Gear hash described above with different
 bounds: skip the first 8192 bytes of each tile, cut when `(h & 0x1fff) == 0`,
 or at 65536 bytes, or at end of file. Scanning starts 131072 bytes before the
 span (or at offset zero), so both peers cut at the same content positions
@@ -66,8 +72,8 @@ regardless of where a shard or span begins. The sender cuts its source the
 same way, starting 131072 bytes before each shard. A tile may cross a shard
 edge; the sender then references only the part inside the shard.
 
-The frame is bounded by 4 plus, for each granted shard, 12 bytes plus 14 bytes
-times `(length + 8 MiB + 65536) / 8192 + 2`. Truncated digests only nominate
+The frame is bounded by 4 plus, for each granted shard, 26 bytes times
+`(length + 2 MiB + 131072) / 8192 + 2`. Truncated digests only nominate
 candidates. A false match yields a shard whose SHA-256 fails, which stops the
 transfer without publication.
 
@@ -129,7 +135,9 @@ before optional Zstandard compression. High-entropy, fresh files therefore
 take one RAW operation per shard in the common case. Neither peer builds a
 whole-file tile index. With a maximum 32 grants per batch and 4 MiB shards,
 each side tracks at most 8192 basis records or encountered tiles per lane in
-the 0.2.0 format. Anchored windows add up to 8 MiB of margin per granted shard.
+the 0.2.0 format. With anchored tiles the receiver releases cached tiles more
+than 1 MiB plus 128 KiB behind the lowest offset still to be granted, and the
+sender forgets tiles far behind its current grant once it holds over a million.
 
 The JSON logical counters count original file bytes. Literal bytes include
 RAW and ZSTD before compression. Other categories report ZERO, COPY or BASIS

@@ -58,16 +58,24 @@ lanes.
 
 The receiver allocates disjoint shards from the shared queue and sends numbered
 BATCH grants (type 17). Sequence numbers on each lane begin at 1 and increase
-by one. A fresh lane can queue up to two nonempty grants, allowing the sender
-to continue after a batch without waiting for its round-trip acknowledgement.
-A basis-enabled lane uses one outstanding grant, since the receiver also sends
-that batch's content signatures. Scheduling divides the remaining work among
-the maximum number of lanes and respects the configured window, so lanes
-added later still find work. The adaptive client starts with two lanes and
-doubles them while each step adds at least 10% throughput. It measures
-progress with kernel TCP byte counters and lets each step settle for at least
-0.5 s or four round trips. It asks surplus lanes to drain when a step does not
-help. A retiring lane finishes
+by one. The reference receiver queues up to three nonempty grants on a fresh
+lane, so the sender continues after a batch without waiting for its round-trip
+acknowledgement. With 0.2.0 basis advertisements a lane uses one outstanding
+grant, since the receiver sends that batch's signatures after the grant. With
+anchored tiles the TILES frame follows each grant immediately, so a lane
+queues up to eight grants while its unacknowledged TILES frames total under
+48 KiB. That bound keeps both peers from blocking on writes at the same time.
+Senders process grants in order and impose no queue limit of their own.
+Scheduling divides the remaining work among the maximum number of lanes and
+respects the configured window, so lanes added later still find work.
+
+The adaptive client opens up to four lanes' TCP, TLS and token handshakes in
+parallel with the control connection, and closes any it does not use. It
+starts with two lanes, or four when anchored tiles are negotiated, and doubles
+them while each step adds at least 10% throughput. It judges fresh transfers by
+kernel TCP byte counters and basis transfers by verified file progress. Each
+step settles for at least 0.5 s or four round trips and is measured over at
+least 2 s or four round trips. Surplus lanes drain when a step does not help. A retiring lane finishes
 its outstanding grants before closing.
 
 For each grant, the sender and receiver use [BASIS and RECIPE frames](SRP2-WIRE.md).
@@ -105,8 +113,9 @@ uses explicit zero writes. Filesystem-reported source holes can skip reads.
 A dense file can encounter an out-of-space error during reconstruction.
 Journal rehashing and publication retain the same integrity guarantees.
 
-Basis matches are limited to the current grant, plus 4 MiB on each side with
-anchored tiles. A file-wide rearrangement can therefore need substantial
+Basis matches are limited to the current grant, or with anchored tiles to
+tiles advertised so far in the transfer, which include 1 MiB on each side of
+every granted shard. A file-wide rearrangement can therefore need substantial
 literal traffic. A dense first copy of unrelated
 pseudorandom or encrypted bytes will send roughly the file size. Public HTTP(S)
 downloads use the existing [HTTP adapter](HTTP.md). The new peer protocol

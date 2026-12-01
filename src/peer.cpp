@@ -221,6 +221,7 @@ struct Transfer {
   std::unique_ptr<Target> target;
   std::unique_ptr<Source> basis;
   bool use_basis=false, inline_lane=false, anchored=false;
+  std::shared_ptr<v2::Anchors> anchors=v2::make_anchors();
   std::atomic<uint64_t> literal_bytes{0},basis_bytes{0},repeat_bytes{0},zero_bytes{0};
   std::vector<Digest> hashes;
   std::vector<uint8_t> state; // missing, verified, assigned
@@ -282,6 +283,11 @@ struct Transfer {
     return total;
   }
   bool complete() const {return verified_count.load()==g.count;}
+  // Lowest offset that a future grant can start at.
+  uint64_t frontier() {
+    std::lock_guard<std::mutex> l(mutex);
+    return cursor<g.count ? g.offset(cursor) : g.size;
+  }
   std::vector<uint64_t> grant(uint32_t limit=MaxWindow) {
     std::lock_guard<std::mutex> l(mutex);
     if(aborted) throw Error(failure);
@@ -566,7 +572,8 @@ void recipe_sender(Channel& ch,Transfer& t,uint32_t lane_id) {
     auto ids=parse_batch(request.payload,t.cfg.window);
     if(ids.empty()) {ch.send(LaneDone,sequence,0);return;}
     t.reserve(ids);
-    auto batch=v2::send_batch(ch,t.source->fd.get(),pieces(t.g,ids),t.cfg.compression,t.use_basis,t.anchored);
+    auto batch=v2::send_batch(ch,t.source->fd.get(),pieces(t.g,ids),t.cfg.compression,t.use_basis,
+                              t.anchored?t.anchors.get():nullptr);
     accept_result(t,ids,batch);
     bool retire=t.manage_lanes && lane_id>=t.desired_lanes.load();
     ch.send(BatchSent,sequence,0,Bytes{uint8_t(retire)});
@@ -574,14 +581,21 @@ void recipe_sender(Channel& ch,Transfer& t,uint32_t lane_id) {
 }
 
 void recipe_receiver(Channel& ch,Transfer& t,uint32_t lane_id) {
-  struct Grant {uint64_t sequence;std::vector<uint64_t> ids;};
+  struct Grant {uint64_t sequence;std::vector<uint64_t> ids;uint64_t tile_bytes;};
   std::deque<Grant> pending;
   bool exhausted=false,retire=false;
   uint64_t sequence=0;
-  const size_t depth=t.use_basis?1:2;
+  // Anchored tiles travel right behind each grant, so basis lanes can pipeline
+  // like fresh ones. Unacknowledged tile frames stay far below any socket
+  // buffer, so neither peer can block writing while the other also writes.
+  const bool anchored=t.use_basis && t.anchored;
+  const size_t depth=anchored?8:(t.use_basis?1:3);
+  constexpr uint64_t TileBudget=48*1024;
+  uint64_t tile_bytes=0;
+  const int basis_fd=t.basis?t.basis->fd.get():-1;
   for(;;) {
     t.check();
-    while(!retire && !exhausted && pending.size()<depth) {
+    while(!retire && !exhausted && pending.size()<depth && (pending.empty() || tile_bytes<TileBudget)) {
       // Leave ungranted work for every lane the peer may still add, including
       // lanes still authenticating, rather than queueing it on the first lanes.
       uint64_t remaining=t.g.count-t.verified_count.load();
@@ -590,13 +604,18 @@ void recipe_receiver(Channel& ch,Transfer& t,uint32_t lane_id) {
       auto ids=t.grant(sharing);
       if(ids.empty()) {exhausted=true;break;}
       ch.send(Batch,++sequence,0,batch_payload(ids));
-      pending.push_back({sequence,std::move(ids)});
+      uint64_t sent=0;
+      if(anchored) {
+        sent=v2::advertise(ch,basis_fd,pieces(t.g,ids),*t.anchors,lane_id,t.frontier());
+        t.wire+=sent;tile_bytes+=sent;
+      }
+      pending.push_back({sequence,std::move(ids),sent});
     }
     if(pending.empty()) break;
     auto grant=std::move(pending.front());pending.pop_front();
-    int basis=t.basis?t.basis->fd.get():-1;
-    auto batch=v2::receive_batch(ch,t.target->file.get(),basis,pieces(t.g,grant.ids),
-                                 t.cfg.compression,t.use_basis,t.anchored);
+    tile_bytes-=grant.tile_bytes;
+    auto batch=v2::receive_batch(ch,t.target->file.get(),basis_fd,pieces(t.g,grant.ids),
+                                 t.cfg.compression,t.use_basis,anchored?t.anchors.get():nullptr);
     accept_result(t,grant.ids,batch);
     auto sent=expect(ch,BatchSent,1,false);
     if(sent.header.id!=grant.sequence || sent.header.offset!=0 ||
@@ -630,7 +649,9 @@ void run_lane(std::unique_ptr<Channel> ch,const std::shared_ptr<Transfer>& t,uin
   if(attached)t->remove_lane(ch->fd());
 }
 
-void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t) {
+using Spare=std::future<std::unique_ptr<Channel>>;
+
+void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t,std::vector<Spare>& spare) {
   if(t->complete())return;
   std::vector<std::thread> threads;
   struct JoinThreads {
@@ -641,9 +662,14 @@ void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t
   auto launch=[&] {
     uint32_t id=launched++;
     t->desired_lanes=launched;
-    try {threads.emplace_back([&,id] {
+    Spare ready;
+    if(!spare.empty()) {ready=std::move(spare.back());spare.pop_back();}
+    try {threads.emplace_back([&,id,ready=std::move(ready)]() mutable {
       try {
-        auto ch=connect_channel(host,t->cfg.port,t->cfg.transport);
+        // A lane connected during session setup skips its own handshakes.
+        std::unique_ptr<Channel> ch;
+        if(ready.valid()) try {ch=ready.get();} catch(const std::exception&) {}
+        if(!ch) ch=connect_channel(host,t->cfg.port,t->cfg.transport);
         Encoder e;e.bytes(t->session.data(),16);e.bytes(t->secret.data(),32);e.u32(id);
         ch->send(t->cfg.protocol==2?Lane2:Lane,0,0,e.data);
         if(t->cfg.protocol==2) ch->use_v2();
@@ -657,8 +683,12 @@ void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t
   // Automatic lanes probe in doubling steps. Each step settles before it is
   // measured, so lanes still authenticating or ramping up on a long path are
   // not judged early. A step stays only if it adds at least 10% throughput.
+  // Windows span at least 2 s: kernel counts briefly overstate new lanes while
+  // their receive buffers fill, and a longer window dilutes that fixed burst.
   bool probing=t->cfg.automatic && launched<t->cfg.maximum;
-  bool kernel_counts=true;
+  // Basis transfers move little data per verified byte, so judge them by file
+  // progress; otherwise by kernel byte counts, which advance continuously.
+  bool kernel_counts=!t->use_basis;
   uint32_t kept=launched;
   double kept_rate=0;
   double phase_start=monotonic_seconds(),window_start=0;
@@ -675,8 +705,8 @@ void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t
     if(probing) {
       auto p=t->transport_progress();
       // New lanes need several round trips for TCP, TLS and authentication
-      // before they carry data; the measurement window then spans at least 1 s.
-      const double settle=std::max(0.5,4*p.rtt),period=std::max(1.0,4*p.rtt);
+      // before they carry data.
+      const double settle=std::max(0.5,4*p.rtt),period=std::max(2.0,4*p.rtt);
       if(!measuring && now-phase_start>=settle) {
         measuring=true;window_start=now;window_bytes=progress_bytes(p);window_verified=t->verified.load();
       } else if(measuring && now-window_start>=period) {
@@ -799,6 +829,18 @@ int client(const std::string& command,const Options& options,const Config& origi
   if(sending && !original.basis_path.empty())
     throw Error("--basis is a receiver-side path; set it on serve for an upload");
   auto basis=open_basis(original.basis_path);
+  // Start the first data lanes' TCP, TLS and token handshakes alongside the
+  // control connection; on a long path this hides several round trips.
+  std::vector<Spare> spare;
+  const bool fixed_single=!original.automatic && original.initial==1;
+  const bool many_shards=!sending || uint64_t(source->initial.st_size)>original.chunk;
+  // Automatic mode may double to four lanes; having them ready makes that step free.
+  const uint32_t ready_lanes=std::min(original.automatic?4u:original.initial,original.maximum);
+  if(!fixed_single && original.maximum>1 && many_shards)
+    for(uint32_t i=0;i<ready_lanes;++i)
+      spare.push_back(std::async(std::launch::async,[host,port=original.port,transport=original.transport] {
+        return connect_channel(host,port,transport);
+      }));
   auto channel=connect_channel(host,original.port,original.transport);
   uint8_t version=original.protocol;
   if(!version) version=channel->peer_v2()?2:1;
@@ -827,6 +869,9 @@ int client(const std::string& command,const Options& options,const Config& origi
   if(sending && size!=uint64_t(source->initial.st_size))throw Error("server changed upload size");
   if(!original.automatic && original.initial>maximum)throw Error("server stream cap below requested fixed stream count");
   Config c=original;c.protocol=version;c.maximum=maximum;c.initial=std::min(c.initial,maximum);c.window=window;
+  // Anchored basis transfers are short and CPU-bound per lane (hashing and
+  // reconstruction), too short for probing; start them on four lanes.
+  if(c.automatic && (flags&8)) c.initial=std::min(4u,maximum);
   auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,sending,started);
   t->manage_lanes=c.automatic;
   t->session=std::move(session);t->secret=std::move(secret);t->source=std::move(source);
@@ -851,7 +896,7 @@ int client(const std::string& command,const Options& options,const Config& origi
   try {
     if(t->inline_lane) inline_transfer(*channel,*t);
     else {
-      run_client_lanes(host,t);
+      run_client_lanes(host,t,spare);
       channel->send(LanesFinished,0,0);
     }
     auto digest=sending?sender_finish(*channel,*t):receiver_finish(*channel,*t);
@@ -955,7 +1000,9 @@ struct Server {
   void connection(std::unique_ptr<Channel> ch) {
     bool owns_once=false;
     try {
-      auto first=ch->receive(ControlLimit);
+      Frame first;
+      // Clients may pre-connect authenticated lanes and close unused ones.
+      try {first=ch->receive(ControlLimit);} catch(const std::exception&) {return;}
       if(first.header.type==Open || first.header.type==Open2) {
         if(once) {
           bool expected=false;
