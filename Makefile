@@ -3,7 +3,7 @@ CPPFLAGS += -Isrc $(shell pkg-config --cflags openssl libcurl libzstd)
 CXXFLAGS ?= -O3 -DNDEBUG
 CXXFLAGS += -std=c++17 -Wall -Wextra -Wpedantic -pthread -D_FILE_OFFSET_BITS=64
 LDLIBS += $(shell pkg-config --libs openssl libcurl libzstd) -pthread
-SOURCES := src/main.cpp src/transport.cpp src/peer.cpp src/download.cpp
+SOURCES := src/main.cpp src/transport.cpp src/peer.cpp src/srp2.cpp src/download.cpp
 OBJECTS := $(SOURCES:src/%.cpp=build/%.o)
 PREFIX ?= /usr/local
 

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: CPAL-1.0
 #include "transport.hpp"
+#include "srp2.hpp"
+#include <deque>
 
 #include <algorithm>
 #include <atomic>
@@ -27,7 +29,7 @@ namespace {
 constexpr uint8_t Open=10, Offer=11, Resume=12, ResumeReply=13, Ready=14;
 constexpr uint8_t Lane=15, LaneOk=16, Batch=17, Data=18, Ack=19;
 constexpr uint8_t Finish=20, Commit=21, LaneDone=22, LanesFinished=23, BatchSent=24;
-constexpr uint8_t ResumeProgress=25;
+constexpr uint8_t ResumeProgress=25, Open2=26, Offer2=27, Lane2=28, PullState2=29;
 constexpr uint16_t Compressed=1;
 constexpr uint64_t MaxChunk=4ULL*1024*1024, MaxShards=1ULL<<20;
 constexpr uint64_t MaxResumeBytes=8ULL*1024*1024;
@@ -43,11 +45,21 @@ struct Config {
   uint32_t initial=2, maximum=8, window=8;
   uint8_t compression=2; // off, on, automatic
   bool automatic=true, json=false, quiet=false;
+  uint8_t protocol=0;  // 0 negotiates the highest common version
+  std::string basis_path;
 };
 
 Config config(const Options& o,bool server) {
   Config c;
   c.transport=transport_options(o,server);
+  auto version=o.get("protocol","auto");
+  if(version=="1") c.protocol=1;
+  else if(version=="2") c.protocol=2;
+  else if(version!="auto") throw Error("--protocol must be auto, 1, or 2");
+  c.transport.advertise_v2=c.protocol!=1;
+  c.basis_path=o.get("basis");
+  if(o.has("basis") && c.basis_path.empty()) throw Error("--basis needs a local filename");
+  if(c.protocol==1 && !c.basis_path.empty()) throw Error("--basis requires SRP/2");
   auto port=o.number("port",8737);
   if(port==0 || port>65535) throw Error("port must be between 1 and 65535");
   c.port=uint16_t(port);
@@ -133,7 +145,7 @@ struct Target {
   std::vector<uint8_t> hinted;
   bool published=false;
 
-  Target(int directory_fd,std::string name,const Geometry& g):
+  Target(int directory_fd,std::string name,const Geometry& g,bool sparse=false):
       directory(directory_fd),leaf(std::move(name)),geometry(g),hints(g.count),hinted(g.count,0) {
     if(directory.get()<0) throw Error(errno_text("open destination directory"));
     check_leaf(leaf);
@@ -154,7 +166,7 @@ struct Target {
     if(file.get()<0) throw Error(errno_text("open partial"));
     regular_private(file.get(),"partial");
     if(!had_part && ftruncate(file.get(),off_t(g.size))<0) throw Error(errno_text("size partial"));
-    if(!had_part && g.size>0 && fallocate(file.get(),0,0,off_t(g.size))<0 && errno!=EOPNOTSUPP && errno!=ENOSYS)
+    if(!sparse && !had_part && g.size>0 && fallocate(file.get(),0,0,off_t(g.size))<0 && errno!=EOPNOTSUPP && errno!=ENOSYS)
       throw Error(errno_text("allocate destination space"));
     journal.reset(openat(directory.get(),state.c_str(),O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600));
     if(journal.get()<0) throw Error(errno_text("open resume journal"));
@@ -179,6 +191,9 @@ struct Target {
     }
     if(lseek(journal.get(),0,SEEK_END)<0) throw Error(errno_text("seek resume journal"));
   }
+  bool has_resume() const {
+    return std::find(hinted.begin(),hinted.end(),uint8_t(1))!=hinted.end();
+  }
   void remember(uint64_t i,const Digest& hash) {
     Encoder e; e.u64(i); e.bytes(hash.data(),hash.size());
     write_all_fd(journal.get(),e.data.data(),e.data.size());
@@ -202,6 +217,9 @@ struct Transfer {
   bool sender=false;
   std::unique_ptr<Source> source;
   std::unique_ptr<Target> target;
+  std::unique_ptr<Source> basis;
+  bool use_basis=false, inline_lane=false;
+  std::atomic<uint64_t> literal_bytes{0},basis_bytes{0},repeat_bytes{0},zero_bytes{0};
   std::vector<Digest> hashes;
   std::vector<uint8_t> state; // missing, verified, assigned
   std::mutex mutex;
@@ -239,11 +257,11 @@ struct Transfer {
     std::lock_guard<std::mutex> l(mutex); lane_fds.erase(fd); --live; changed.notify_all();
   }
   bool complete() const {return verified_count.load()==g.count;}
-  std::vector<uint64_t> grant() {
+  std::vector<uint64_t> grant(uint32_t limit=MaxWindow) {
     std::lock_guard<std::mutex> l(mutex);
     if(aborted) throw Error(failure);
     std::vector<uint64_t> out;
-    while(cursor<g.count && out.size()<cfg.window) {
+    while(cursor<g.count && out.size()<std::min(cfg.window,limit)) {
       auto i=cursor++; if(state[i]==0) {state[i]=2;out.push_back(i);}
     }
     return out;
@@ -266,7 +284,9 @@ struct Transfer {
   Digest manifest() {
     check(); if(!complete()) throw Error("transfer is incomplete");
     Hash h; constexpr char domain[]="SRP/1 ordered shard manifest\0";
-    h.update(domain,sizeof(domain)-1);
+    constexpr char domain2[]="SRP/2 ordered shard manifest\0";
+    if(cfg.protocol==2) h.update(domain2,sizeof(domain2)-1);
+    else h.update(domain,sizeof(domain)-1);
     Encoder e; e.u64(g.size); e.u64(g.chunk); e.u64(g.count); h.update(e.data.data(),e.data.size());
     for(const auto& digest:hashes) h.update(digest.data(),digest.size());
     return h.finish();
@@ -492,11 +512,91 @@ void receiver_lane(Channel& ch,Transfer& t,uint32_t lane_id) {
     ch.send(Ack,sequence,0,batch_payload(ids));
   }
 }
+// Grants are ordered per lane. A new grant can already be waiting at the
+// sender when its last recipe finishes. The empty grant acknowledges receipt
+// of every preceding batch on this lane.
+std::vector<v2::Piece> pieces(const Geometry& geometry,const std::vector<uint64_t>& ids) {
+  std::vector<v2::Piece> result;
+  result.reserve(ids.size());
+  for(auto i:ids) result.push_back({i,geometry.offset(i),geometry.length(i)});
+  return result;
+}
+
+void accept_result(Transfer& t,const std::vector<uint64_t>& ids,const v2::Result& batch) {
+  if(batch.hashes.size()!=ids.size()) throw Error("incomplete SRP/2 batch");
+  for(size_t k=0;k<ids.size();++k) t.done(ids[k],batch.hashes[k]);
+  t.wire+=batch.stats.wire_bytes;
+  t.literal_bytes+=batch.stats.literal_bytes;
+  t.basis_bytes+=batch.stats.basis_bytes;
+  t.repeat_bytes+=batch.stats.repeat_bytes;
+  t.zero_bytes+=batch.stats.zero_bytes;
+}
+
+void recipe_sender(Channel& ch,Transfer& t,uint32_t lane_id) {
+  uint64_t sequence=0;
+  for(;;) {
+    t.check();
+    auto request=expect(ch,Batch,4+8*MaxWindow,false);
+    if(request.header.id!=++sequence || request.header.offset!=0) throw Error("invalid SRP/2 grant sequence");
+    auto ids=parse_batch(request.payload,t.cfg.window);
+    if(ids.empty()) {ch.send(LaneDone,sequence,0);return;}
+    t.reserve(ids);
+    auto batch=v2::send_batch(ch,t.source->fd.get(),pieces(t.g,ids),t.cfg.compression,t.use_basis);
+    accept_result(t,ids,batch);
+    bool retire=t.manage_lanes && lane_id>=t.desired_lanes.load();
+    ch.send(BatchSent,sequence,0,Bytes{uint8_t(retire)});
+  }
+}
+
+void recipe_receiver(Channel& ch,Transfer& t,uint32_t lane_id) {
+  struct Grant {uint64_t sequence;std::vector<uint64_t> ids;};
+  std::deque<Grant> pending;
+  bool exhausted=false,retire=false;
+  uint64_t sequence=0;
+  const size_t depth=t.use_basis?1:2;
+  for(;;) {
+    t.check();
+    while(!retire && !exhausted && pending.size()<depth) {
+      // Share the tail across lanes, including lanes still authenticating.
+      uint64_t remaining=t.g.count-t.verified_count.load();
+      auto sharing=uint32_t(std::max<uint64_t>(1,std::min<uint64_t>(t.cfg.window,
+          remaining/(depth*std::max<uint32_t>(1,t.cfg.initial)))));
+      auto ids=t.grant(sharing);
+      if(ids.empty()) {exhausted=true;break;}
+      ch.send(Batch,++sequence,0,batch_payload(ids));
+      pending.push_back({sequence,std::move(ids)});
+    }
+    if(pending.empty()) break;
+    auto grant=std::move(pending.front());pending.pop_front();
+    int basis=t.basis?t.basis->fd.get():-1;
+    auto batch=v2::receive_batch(ch,t.target->file.get(),basis,pieces(t.g,grant.ids),
+                                 t.cfg.compression,t.use_basis);
+    accept_result(t,grant.ids,batch);
+    auto sent=expect(ch,BatchSent,1,false);
+    if(sent.header.id!=grant.sequence || sent.header.offset!=0 ||
+       sent.payload.size()!=1 || sent.payload[0]>1) throw Error("invalid SRP/2 batch marker");
+    retire=retire || sent.payload[0] || (t.manage_lanes && lane_id>=t.desired_lanes.load());
+  }
+  ch.send(Batch,++sequence,0,batch_payload({}));
+  auto end=expect(ch,LaneDone,0,false);
+  if(end.header.id!=sequence || end.header.offset!=0) throw Error("invalid SRP/2 lane completion");
+}
+
+void transfer_lane(Channel& ch,Transfer& t,uint32_t id) {
+  if(t.cfg.protocol==2) {
+    if(t.sender) recipe_sender(ch,t,id);
+    else recipe_receiver(ch,t,id);
+  } else {
+    if(t.sender) sender_lane(ch,t,id);
+    else receiver_lane(ch,t,id);
+  }
+}
+
 void run_lane(std::unique_ptr<Channel> ch,const std::shared_ptr<Transfer>& t,uint32_t id,bool registered=false) {
   bool attached=registered;
   try {
     if(!attached) {t->add_lane(id,ch->fd());attached=true;}
-    if(t->sender) sender_lane(*ch,*t,id); else receiver_lane(*ch,*t,id);
+    transfer_lane(*ch,*t,id);
   } catch(const std::exception& e) {
     try{send_error(*ch,e.what());}catch(...){}
     t->fail(e.what());
@@ -519,7 +619,9 @@ void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t
       try {
         auto ch=connect_channel(host,t->cfg.port,t->cfg.transport);
         Encoder e;e.bytes(t->session.data(),16);e.bytes(t->secret.data(),32);e.u32(id);
-        ch->send(Lane,0,0,e.data);expect(*ch,LaneOk,0);
+        ch->send(t->cfg.protocol==2?Lane2:Lane,0,0,e.data);
+        if(t->cfg.protocol==2) ch->use_v2();
+        expect(*ch,LaneOk,0);
         run_lane(std::move(ch),t,id);
       } catch(const std::exception& e) {t->fail(e.what());}
     });} catch(const std::exception& e) {t->fail(e.what());throw;}
@@ -579,6 +681,7 @@ Digest receiver_finish(Channel& control,Transfer& t) {
   auto finish=expect(control,Finish,32);t.check();
   auto digest=t.manifest();if(parse_digest(finish.payload)!=digest)throw Error("final ordered manifest mismatch");
   t.closing=true;
+  if(t.basis) t.basis->unchanged();
   t.target->publish();control.send(Commit,0,0,digest_payload(digest));return digest;
 }
 void report(const Transfer& t,const Digest& manifest,const std::string& direction) {
@@ -586,14 +689,17 @@ void report(const Transfer& t,const Digest& manifest,const std::string& directio
   double speed=double(t.g.size)/elapsed/(1024*1024);
   std::lock_guard<std::mutex> lock(output_mutex);
   if(t.cfg.json) {
-    std::cout<<"{\"direction\":\""<<json_escape(direction)<<"\",\"bytes\":"<<t.g.size
+    std::cout<<"{\"protocol\":"<<int(t.cfg.protocol);
+    if(t.cfg.protocol==2) std::cout<<",\"basis_bytes\":"<<t.basis_bytes<<",\"repeat_bytes\":"<<t.repeat_bytes
+      <<",\"zero_bytes\":"<<t.zero_bytes<<",\"literal_bytes\":"<<t.literal_bytes;
+    std::cout<<",\"direction\":\""<<json_escape(direction)<<"\",\"bytes\":"<<t.g.size
       <<",\"logical_bytes\":"<<t.g.size<<",\"wire_bytes\":"<<t.wire
       <<",\"resumed_bytes\":"<<t.resumed<<",\"seconds\":"<<elapsed
       <<",\"mib_per_second\":"<<speed<<",\"streams\":"<<t.lanes
       <<",\"manifest_sha256\":\""<<json_escape(hex(manifest))<<"\"}\n";
   } else if(!t.cfg.quiet) {
     std::cout<<direction<<" committed "<<t.g.size<<" bytes in "<<elapsed<<" s ("<<speed
-      <<" MiB/s, "<<t.lanes<<" streams, "<<t.resumed<<" resumed bytes)\n"
+      <<" MiB/s, SRP/"<<int(t.cfg.protocol)<<", "<<t.lanes<<" streams, "<<t.resumed<<" resumed bytes)\n"
       <<"manifest SHA-256: "<<hex(manifest)<<"\n";
   }
 }
@@ -601,6 +707,27 @@ void report(const Transfer& t,const Digest& manifest,const std::string& directio
 Encoder offer_payload(const Transfer& t) {
   Encoder e;e.u64(t.g.size);e.u64(t.g.chunk);e.u32(t.cfg.maximum);e.u32(t.cfg.window);e.u8(t.cfg.compression);
   e.bytes(t.session.data(),16);e.bytes(t.secret.data(),32);return e;
+}
+
+std::unique_ptr<Source> open_basis(const std::string& path) {
+  if(path.empty()) return nullptr;
+  auto leaf=std::filesystem::path(path).filename().string();
+  // A partial, journal, or lock is mutable during the transfer and cannot
+  // serve as the immutable basis. Target also rejects writable hard links.
+  for(const std::string suffix:{".srp.part",".srp.state",".srp.lock"}) {
+    if(!leaf.empty() && leaf.front()=='.' && leaf.size()>=suffix.size() &&
+       leaf.compare(leaf.size()-suffix.size(),suffix.size(),suffix)==0)
+      throw Error("basis cannot be a transfer sidecar");
+  }
+  int fd=open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+  if(fd<0) throw Error(errno_text("open basis "+path));
+  return std::make_unique<Source>(fd);
+}
+
+void inline_transfer(Channel& channel,Transfer& t) {
+  if(t.complete()) return;
+  t.lanes=1;
+  transfer_lane(channel,t,0);
 }
 
 int client(const std::string& command,const Options& options,const Config& original,double started) {
@@ -616,33 +743,60 @@ int client(const std::string& command,const Options& options,const Config& origi
   check_leaf(name);
   std::string output=options.get("output");
   if(!sending && output.empty())throw Error("receive requires --output FILE");
+  if(sending && !original.basis_path.empty())
+    throw Error("--basis is a receiver-side path; set it on serve for an upload");
+  auto basis=open_basis(original.basis_path);
   auto channel=connect_channel(host,original.port,original.transport);
+  uint8_t version=original.protocol;
+  if(!version) version=channel->peer_v2()?2:1;
+  if(version==2 && !channel->peer_v2()) throw Error("server does not advertise SRP/2");
+  if(basis && version!=2) throw Error("receiver basis requires an SRP/2 server");
   Encoder opening;opening.u8(sending?1:2);opening.string(name);opening.u64(original.chunk);
   opening.u32(original.initial);opening.u32(original.maximum);opening.u32(original.window);opening.u8(original.compression);
   if(sending) opening.u64(uint64_t(source->initial.st_size));
-  channel->send(Open,0,0,opening.data);
-  auto offer=expect(*channel,Offer);Decoder d(offer.payload);
+  bool single=!original.automatic && original.initial==1;
+  if(version==2) opening.u8(uint8_t((basis?1:0)|(single?2:0)));
+  channel->send(version==2?Open2:Open,0,0,opening.data);
+  if(version==2) channel->use_v2();
+  auto offer=expect(*channel,version==2?Offer2:Offer);Decoder d(offer.payload);
   auto size=d.u64(),chunk=d.u64();auto maximum=d.u32(),window=d.u32();auto compression=d.u8();
-  auto session=d.bytes(16),secret=d.bytes(32);d.end();
+  auto session=d.bytes(16),secret=d.bytes(32);
+  uint8_t flags=version==2?d.u8():0;
+  if(flags>7 || (!sending && bool(flags&1)!=bool(basis)) || (!sending && (flags&2)))
+    throw Error("invalid SRP/2 offer features");
+  d.end();
   if(chunk!=original.chunk || maximum<1 || maximum>original.maximum || window<1 || window>original.window || compression>2)
     throw Error("invalid negotiated transfer parameters");
   if(compression!=original.compression)throw Error("server changed requested compression mode");
   if(sending && size!=uint64_t(source->initial.st_size))throw Error("server changed upload size");
   if(!original.automatic && original.initial>maximum)throw Error("server stream cap below requested fixed stream count");
-  Config c=original;c.maximum=maximum;c.initial=std::min(c.initial,maximum);c.window=window;
+  Config c=original;c.protocol=version;c.maximum=maximum;c.initial=std::min(c.initial,maximum);c.window=window;
   auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,sending,started);
   t->manage_lanes=c.automatic;
   t->session=std::move(session);t->secret=std::move(secret);t->source=std::move(source);
-  if(sending) sender_resume(*channel,*t);
-  else {
-    auto path=std::filesystem::path(output);auto parent=path.parent_path();if(parent.empty())parent=".";
-    t->target=std::make_unique<Target>(open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),path.filename().string(),t->g);
-    receiver_resume(*channel,*t);
+  t->use_basis=flags&1;
+  t->basis=std::move(basis);
+  t->inline_lane=flags&4;
+  if(version==2 && t->inline_lane!=(single || maximum==1 || t->g.count<=1))
+    throw Error("invalid SRP/2 inline-mode selection");
+  if(sending) {
+    if(version==1 || (flags&2)) sender_resume(*channel,*t);
+  } else {
+    auto path=std::filesystem::path(output);
+    auto parent=path.parent_path();if(parent.empty()) parent=".";
+    t->target=std::make_unique<Target>(open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),
+                                       path.filename().string(),t->g,version==2);
+    bool resume=t->target->has_resume();
+    if(version==2) channel->send(PullState2,0,0,Bytes{uint8_t(resume)});
+    if(version==1 || resume) receiver_resume(*channel,*t);
   }
   expect(*channel,Ready,0);
   try {
-    run_client_lanes(host,t);
-    channel->send(LanesFinished,0,0);
+    if(t->inline_lane) inline_transfer(*channel,*t);
+    else {
+      run_client_lanes(host,t);
+      channel->send(LanesFinished,0,0);
+    }
     auto digest=sending?sender_finish(*channel,*t):receiver_finish(*channel,*t);
     report(*t,digest,command);
   } catch(const std::exception& e) {
@@ -664,40 +818,73 @@ struct Server {
     if(root.get()<0)throw Error(errno_text("open server directory"));
   }
   void lane(std::unique_ptr<Channel>& ch,const Frame& f) {
-    require_header(f.header,Lane);Decoder d(f.payload);
+    bool v2=f.header.type==Lane2;
+    require_header(f.header,v2?Lane2:Lane);
+    if(v2) ch->use_v2();
+    Decoder d(f.payload);
     auto id=d.bytes(16),secret=d.bytes(32);auto index=d.u32();d.end();
     std::shared_ptr<Transfer> t;
     {std::lock_guard<std::mutex> lock(mutex);auto found=sessions.find(hex(id.data(),id.size()));
       if(found==sessions.end())throw Error("unknown or expired transfer session");
       t=found->second;}
+    if(v2!=(t->cfg.protocol==2) || t->inline_lane) throw Error("data lane does not match session mode");
     if(CRYPTO_memcmp(t->secret.data(),secret.data(),32)!=0)throw Error("invalid data lane secret");
     t->add_lane(index,ch->fd());
     try{ch->send(LaneOk,0,0);}catch(...) {t->remove_lane(ch->fd());throw;}
     run_lane(std::move(ch),t,index,true);
   }
   void control(std::unique_ptr<Channel>& ch,const Frame& f) {
-    require_header(f.header,Open);Decoder d(f.payload);auto mode=d.u8();auto name=d.string(180);
+    bool v2=f.header.type==Open2;
+    require_header(f.header,v2?Open2:Open);
+    if(v2) ch->use_v2();
+    if(config.protocol!=0 && config.protocol!=(v2?2:1)) throw Error("requested protocol disabled");
+    Decoder d(f.payload);auto mode=d.u8();auto name=d.string(180);
     check_leaf(name);auto chunk=d.u64();auto initial=d.u32(),maximum=d.u32(),window=d.u32();auto compression=d.u8();
-    uint64_t size=mode==1?d.u64():0;d.end();
+    uint64_t size=mode==1?d.u64():0;
+    uint8_t flags=v2?d.u8():0;
+    if(flags>3 || (mode==1 && (flags&1)) || ((flags&2) && initial!=1))
+      throw Error("invalid SRP/2 opening options");
+    d.end();
     if((mode!=1 && mode!=2) || initial<1 || initial>maximum || maximum>MaxLanes || maximum<1 || window<1 || window>MaxWindow || compression>2)
       throw Error("invalid transfer negotiation");
     if(controls.fetch_add(1)>=4) {--controls;throw Error("server has too many active transfers");}
     struct ControlGuard {std::atomic<uint32_t>& count;~ControlGuard(){--count;}} guard{controls};
-    double started=monotonic_seconds();Config c=config;c.chunk=chunk;c.maximum=std::min(maximum,config.maximum);
+    double started=monotonic_seconds();Config c=config;c.protocol=v2?2:1;c.chunk=chunk;c.maximum=std::min(maximum,config.maximum);
     c.initial=std::min(initial,c.maximum);c.window=std::min(window,config.window);c.compression=compression;
     std::unique_ptr<Source> source;
     if(mode==2) {source=std::make_unique<Source>(openat(root.get(),name.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC));size=uint64_t(source->initial.st_size);}
     auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,mode==2,started);t->source=std::move(source);
-    if(mode==1) t->target=std::make_unique<Target>(dup(root.get()),name,t->g);
+    if(mode==1) {
+      if(v2) t->basis=open_basis(c.basis_path);
+      t->target=std::make_unique<Target>(dup(root.get()),name,t->g,v2);
+    }
+    t->use_basis=bool(t->basis) || bool(flags&1);
+    t->inline_lane=v2 && ((flags&2) || c.maximum==1 || t->g.count<=1);
     auto key=hex(t->session.data(),t->session.size());
     try {
-      ch->send(Offer,0,0,offer_payload(*t).data);
-      if(t->sender)sender_resume(*ch,*t);else receiver_resume(*ch,*t);
-      {std::lock_guard<std::mutex> lock(mutex);sessions.emplace(key,t);}
+      bool resume=t->target && t->target->has_resume();
+      auto offer=offer_payload(*t);
+      if(v2) offer.u8(uint8_t(t->use_basis)|(resume?2:0)|(t->inline_lane?4:0));
+      ch->send(v2?Offer2:Offer,0,0,offer.data);
+      if(v2 && t->sender) {
+        auto reply=expect(*ch,PullState2,1);
+        if(reply.payload.size()!=1 || reply.payload[0]>1) throw Error("invalid pull resume state");
+        resume=reply.payload[0];
+      }
+      if(!v2 || resume) {
+        if(t->sender) sender_resume(*ch,*t);else receiver_resume(*ch,*t);
+      }
+      if(!t->inline_lane) {
+        std::lock_guard<std::mutex> lock(mutex);sessions.emplace(key,t);
+      }
       ch->send(Ready,0,0);
       Digest digest{};
-      wait_server_sender(*t);
-      expect(*ch,LanesFinished,0);t->closing=true;
+      if(t->inline_lane) inline_transfer(*ch,*t);
+      else {
+        wait_server_sender(*t);
+        expect(*ch,LanesFinished,0);
+      }
+      t->closing=true;
       if(t->sender) digest=sender_finish(*ch,*t);
       else digest=receiver_finish(*ch,*t);
       report(*t,digest,t->sender?"send":"receive");
@@ -711,7 +898,7 @@ struct Server {
     bool owns_once=false;
     try {
       auto first=ch->receive(ControlLimit);
-      if(first.header.type==Open) {
+      if(first.header.type==Open || first.header.type==Open2) {
         if(once) {
           bool expected=false;
           if(!attempted_once.compare_exchange_strong(expected,true))
@@ -721,7 +908,7 @@ struct Server {
         control(ch,first);
         if(owns_once)failed_once=false;
       }
-      else if(first.header.type==Lane)lane(ch,first);
+      else if(first.header.type==Lane || first.header.type==Lane2)lane(ch,first);
       else throw Error("expected OPEN or LANE after authentication");
     } catch(const std::exception& e) {
       if(ch)try{send_error(*ch,e.what());}catch(...){}
@@ -735,6 +922,7 @@ struct Server {
 int serve(const Options& options,const Config& config) {
   if(!options.positional.empty())throw Error("serve accepts options only");
   auto directory=options.get("dir");if(directory.empty())throw Error("serve requires --dir DIR");
+  if(!config.basis_path.empty()) (void)open_basis(config.basis_path);
   Server server(config,open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),options.has("once"));
   Fd listener(listen_tcp(options.get("host","127.0.0.1"),config.port));
   if(!config.quiet)std::cerr<<"listening on "<<options.get("host","127.0.0.1")<<":"<<config.port<<"\n";
@@ -768,7 +956,7 @@ int peer_main(const std::string& command,const Args& args) {
   double started=monotonic_seconds();
   auto options=parse_options(args,{"plain","once","json","quiet","help"});
   const std::set<std::string> known={"dir","host","port","once","name","output","streams","max-streams",
-    "chunk-size","window","compression","plain","cert","key","pin","ca","token-file","timeout","json","quiet","congestion","help"};
+    "chunk-size","window","compression","protocol","basis","plain","cert","key","pin","ca","token-file","timeout","json","quiet","congestion","help"};
   for(const auto& pair:options.values)if(!known.count(pair.first))throw Error("unknown peer option --"+pair.first);
   auto c=config(options,command=="serve");
   if(command=="serve")return serve(options,c);

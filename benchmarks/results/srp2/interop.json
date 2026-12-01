@@ -1,0 +1,61 @@
+{
+  "old_binary_sha256": "cfaeda9b9426cbaec52f8b18f6d7f57ce7b7a16bb565900a885f5121e48dcaa2",
+  "new_binary_sha256": "a47c6486f2d0f27e5698e17ecb6998ecd53a7eee1ad59d46cd3bff1a841bad0a",
+  "runs": [
+    {
+      "client": "0.1.0",
+      "server": "0.2.0",
+      "operation": "send",
+      "selected": 1,
+      "sha256": "39a1079a409352f2e36d6be2116ba1dfa6b9de5ffdbddad24568f41768f2fa81",
+      "size": 6291475
+    },
+    {
+      "client": "0.1.0",
+      "server": "0.2.0",
+      "operation": "receive",
+      "selected": 1,
+      "sha256": "39a1079a409352f2e36d6be2116ba1dfa6b9de5ffdbddad24568f41768f2fa81",
+      "size": 6291475
+    },
+    {
+      "client": "0.2.0",
+      "server": "0.1.0",
+      "operation": "send",
+      "selected": 1,
+      "sha256": "39a1079a409352f2e36d6be2116ba1dfa6b9de5ffdbddad24568f41768f2fa81",
+      "size": 6291475
+    },
+    {
+      "client": "0.2.0",
+      "server": "0.1.0",
+      "operation": "receive",
+      "selected": 1,
+      "sha256": "39a1079a409352f2e36d6be2116ba1dfa6b9de5ffdbddad24568f41768f2fa81",
+      "size": 6291475
+    },
+    {
+      "client": "0.2.0",
+      "server": "0.1.0",
+      "operation": "require-v2",
+      "result": "rejected",
+      "stderr": "shardrush: server does not advertise SRP/2"
+    },
+    {
+      "client": "0.2.0",
+      "server": "0.2.0",
+      "operation": "send",
+      "selected": 2,
+      "sha256": "39a1079a409352f2e36d6be2116ba1dfa6b9de5ffdbddad24568f41768f2fa81",
+      "size": 6291475
+    },
+    {
+      "client": "0.2.0",
+      "server": "0.2.0",
+      "operation": "receive",
+      "selected": 2,
+      "sha256": "39a1079a409352f2e36d6be2116ba1dfa6b9de5ffdbddad24568f41768f2fa81",
+      "size": 6291475
+    }
+  ]
+}

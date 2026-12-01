@@ -50,8 +50,11 @@ Digest auth_digest(const std::string& token,const std::string& role,const Bytes&
 void authenticate(Channel& c,const TransportOptions& o,bool server) {
   const std::string client_domain="SRP1 client authentication v1";
   const std::string server_domain="SRP1 server authentication v1";
+  constexpr std::array<uint8_t,8> capabilities{'S','R','P','2',0,'C','A','P'};
   if(server){
-    Bytes nonce=random_bytes(32);c.send(1,0,0,nonce);
+    Bytes nonce=random_bytes(32);
+    if(o.advertise_v2) std::copy(capabilities.begin(),capabilities.end(),nonce.begin());
+    c.send(1,0,0,nonce);
     Frame f=c.receive(1024);
     if(f.header.type!=2||f.header.flags||f.header.id||f.header.offset||f.payload.size()!=64)throw Error("invalid authentication frame");
     Bytes client(f.payload.begin(),f.payload.begin()+32);
@@ -65,6 +68,7 @@ void authenticate(Channel& c,const TransportOptions& o,bool server) {
     Bytes payload=nonce;payload.insert(payload.end(),proof.begin(),proof.end());c.send(2,0,0,payload);
     Frame r=c.receive(1024);Digest expected=auth_digest(o.token,server_domain,f.payload,nonce);
     if(r.header.type!=3||r.header.flags||r.header.id||r.header.offset||r.payload.size()!=32||CRYPTO_memcmp(expected.data(),r.payload.data(),32)!=0)throw Error("server authentication failed");
+    c.set_peer_v2(std::equal(capabilities.begin(),capabilities.end(),f.payload.begin()));
   }
 }
 void save_new(const std::string& path,const std::string& data,mode_t mode) {
@@ -243,10 +247,51 @@ void Channel::read(void* data,size_t n){
     p+=k;n-=k;deadline=io_deadline();
   }
 }
-void Channel::send_header(const Header& h){if(h.length>MaxFrame||!h.type)throw Error("invalid outgoing frame");Encoder e;e.bytes("SRP1",4);e.u8(1);e.u8(h.type);e.u8(h.flags>>8);e.u8(h.flags&255);e.u64(h.id);e.u64(h.offset);e.u64(h.length);write(e.data.data(),e.data.size());}
-Header Channel::receive_header(uint64_t limit){Bytes bytes(32);read(bytes.data(),bytes.size());if(std::memcmp(bytes.data(),"SRP1",4)||bytes[4]!=1||!bytes[5])throw Error("invalid SRP/1 header");Decoder d(bytes);d.bytes(5);Header h;h.type=d.u8();h.flags=static_cast<uint16_t>(d.u8())<<8;h.flags|=d.u8();h.id=d.u64();h.offset=d.u64();h.length=d.u64();if(h.length>MaxFrame||h.length>limit)throw Error("SRP frame exceeds size limit");return h;}
+namespace {
+std::array<uint8_t,32> encode_header(const Header& h,uint8_t version) {
+  if(h.length>MaxFrame || !h.type) throw Error("invalid outgoing frame");
+  std::array<uint8_t,32> bytes{'S','R','P',uint8_t('0'+version),version,h.type,
+                                uint8_t(h.flags>>8),uint8_t(h.flags)};
+  size_t position=8;
+  for(uint64_t value : {h.id,h.offset,h.length}) {
+    for(int shift=56;shift>=0;shift-=8) bytes[position++]=uint8_t(value>>shift);
+  }
+  return bytes;
+}
+}
+void Channel::send_header(const Header& h) {
+  auto header=encode_header(h,version_);
+  write(header.data(),header.size());
+}
+Header Channel::receive_header(uint64_t limit) {
+  std::array<uint8_t,32> bytes{};
+  read(bytes.data(),bytes.size());
+  if(std::memcmp(bytes.data(),"SRP",3) || bytes[3]!='0'+version_ ||
+     bytes[4]!=version_ || !bytes[5]) throw Error("invalid SRP header or version");
+  size_t position=8;
+  auto read_u64=[&] {
+    uint64_t value=0;
+    for(unsigned i=0;i<8;++i) value=(value<<8)|bytes[position++];
+    return value;
+  };
+  Header h{bytes[5],uint16_t((uint16_t(bytes[6])<<8)|bytes[7]),read_u64(),read_u64(),read_u64()};
+  if(h.length>MaxFrame || h.length>limit) throw Error("SRP frame exceeds size limit");
+  return h;
+}
 Bytes Channel::receive_payload(const Header& h,uint64_t limit){if(h.length>MaxFrame||h.length>limit)throw Error("SRP payload exceeds limit");Bytes p(h.length);if(!p.empty())read(p.data(),p.size());return p;}
-void Channel::send(uint8_t type,uint64_t id,uint64_t offset,const Bytes& p,uint16_t flags){send_header(Header{type,flags,id,offset,p.size()});if(!p.empty())write(p.data(),p.size());}
+void Channel::send(uint8_t type,uint64_t id,uint64_t offset,const Bytes& payload,uint16_t flags) {
+  auto header=encode_header({type,flags,id,offset,payload.size()},version_);
+  if(!payload.empty() && payload.size()<=512) {
+    // Keep common grants and handshakes in one TCP write / TLS record.
+    std::array<uint8_t,544> message;
+    std::copy(header.begin(),header.end(),message.begin());
+    std::copy(payload.begin(),payload.end(),message.begin()+header.size());
+    write(message.data(),header.size()+payload.size());
+  } else {
+    write(header.data(),header.size());
+    if(!payload.empty()) write(payload.data(),payload.size());
+  }
+}
 Frame Channel::receive(uint64_t limit){Frame f;f.header=receive_header(limit);f.payload=receive_payload(f.header,limit);if(f.header.type==4)throw Error("peer: "+std::string(f.payload.begin(),f.payload.end()));return f;}
 void Channel::shutdown(){::shutdown(fd_.get(),SHUT_RDWR);}
 void send_error(Channel& c,const std::string& msg){std::string m=msg.substr(0,4096);c.send(4,0,0,Bytes(m.begin(),m.end()));}

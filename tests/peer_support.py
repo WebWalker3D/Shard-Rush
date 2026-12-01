@@ -129,6 +129,7 @@ class Server:
         self, binary: Path, directory: Path, token_file: Path,
         certificate: Path | None = None, key: Path | None = None,
         timeout: int = 5, once: bool = False, max_streams: int = 8, window: int = 8,
+        basis: Path | None = None,
     ):
         self.port = unused_port()
         self.log = tempfile.TemporaryFile(mode="w+b")
@@ -138,6 +139,8 @@ class Server:
             "--timeout", str(timeout), "--max-streams", str(max_streams),
             "--window", str(window),
         ]
+        if basis is not None:
+            arguments.extend(["--basis", str(basis)])
         if once:
             arguments.append("--once")
         if certificate is None:

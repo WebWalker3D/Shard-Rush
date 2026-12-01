@@ -1,40 +1,41 @@
 # Shard Rush
 
-**A native Linux file-transfer tool with its own SRP/1 wire protocol.**
+**Shard Rush 0.2.0 transfers files on Linux using the SRP/2 wire protocol.**
+It supports encrypted push and pull, verified resume, and public HTTP(S)
+range downloads. SRP/2 can reconstruct a new file from a previous version at
+the receiver, even when an insertion shifts later offsets. It also recognizes
+repeated blocks and sparse regions during a first copy.
 
-Shard Rush sends and receives large files across concurrent, dynamically
-assigned lanes. It verifies each shard, resumes interrupted work, and
-reports success after the receiver synchronizes and publishes the result.
-It also accelerates compatible public HTTP/HTTPS downloads with validated
-byte-range requests.
-
-**Status:** experimental 0.1.0 reference implementation. The protocol and
-implementation are new. Local integration and performance evidence are in
-this repository; real WAN superiority has not been established.
+[SRP/2 benchmarks with raw results](docs/SRP2-BENCHMARKS.md) ·
+[Protocol and interoperability](docs/SRP2.md) · [Wire format](docs/SRP2-WIRE.md)
 
 Copyright (c) 2026 Blaine Bouvier · **CPAL-1.0** ·
 [License](LICENSE) · [Attribution](NOTICE)
 
-## What SRP/1 does
+## How SRP/2 moves a file
 
-- Defines binary message framing, transfer negotiation, lane binding,
-  scheduling, verified acknowledgments, resume exchange and final commit.
-- Starts fresh peer transfers without hashing the entire file first.
-- Assigns batches from a shared work queue, so faster lanes receive more work.
-- Pipelines multiple shards per lane to reduce acknowledgment stalls.
-- Hashes original shard bytes with SHA-256 and validates digest trailers.
-- Uses TLS 1.3 by default, certificate verification/pinning, and a shared token.
-- Optionally compresses shards with Zstandard; automatic mode samples first.
-- Writes directly to file offsets, with bounded buffers and no shard-file
-  reassembly pass.
-- Revalidates saved partial data and current source ranges before resuming.
-- Publishes without overwriting existing files; final success follows a file
-  flush and parent-directory synchronization.
+The receiver grants ranges to concurrent lanes. For each shard the sender
+describes how to produce its bytes. A recipe can mix fresh data, Zstandard
+literals, zeros, a copy from an earlier range in the batch, and a reference
+to bytes from a previous local file. The receiver verifies the reconstructed
+shard with SHA-256 before marking it complete. The sender receives its final
+commit after the receiver synchronizes and publishes the file.
 
-SRP/1 is an **application protocol over TCP**, with its own messages and
-transfer state machine. Linux supplies transport reliability and congestion
-control. The executable does not wrap rsync, scp or aria2. Public servers
-use the separate HTTP adapter; they do not need SRP/1 installed.
+An optional receiver-local **basis** supplies the previous file. Both endpoints
+find boundaries using the bytes themselves, so a short insertion can leave most
+later chunks reusable. Each lane exchanges signatures for its current batch.
+This avoids a preliminary full-file inventory. An unrelated basis adds scanning
+and signature traffic. Use it when the receiver holds a related version.
+
+On a fresh copy, the protocol can have two batches of work outstanding per lane.
+A one-shard transfer or an explicitly single-stream transfer can carry data on
+its authenticated control connection. Whole zero shards can remain holes on
+filesystems with sparse support. Each peer verifies the same ordered manifest,
+and rerunning a command revalidates saved partials.
+
+The default automatically negotiates SRP/2 with a current peer and SRP/1 with
+an older peer. Use `--protocol 2` to require SRP/2 or `--protocol 1` to select
+the published legacy protocol. Public HTTP(S) servers use the HTTP downloader.
 
 ## Build on Linux
 
@@ -107,6 +108,37 @@ pulls. Plain filenames are served; remote directory traversal is refused.
 Add `--once` to serve exactly one authenticated OPEN attempt and exit; a failed
 attempt returns a nonzero status.
 
+### Transfer a revision using a basis
+
+For a **push**, select the previous version on the receiving server:
+
+```bash
+shardrush serve --dir ./incoming --host 0.0.0.0 \
+  --cert server-cert.pem --key server-key.pem --token-file shared-token.txt \
+  --basis ./incoming/model-v1.gguf
+```
+
+Run the sender with a new output name:
+
+```bash
+shardrush send ./model-v2.gguf RECEIVER_IP --protocol 2 --streams 4 \
+  --token-file shared-token.txt --pin SERVER_FINGERPRINT --json
+```
+
+For a **pull**, supply the basis directly to the receiving command:
+
+```bash
+shardrush receive SERVER_IP model-v2.gguf --output ./model-v2.gguf \
+  --basis ./model-v1.gguf --protocol 2 --streams 4 \
+  --token-file shared-token.txt --pin SERVER_FINGERPRINT --json
+```
+
+The basis is read-only and must stay stable. Use a separate output name.
+Selecting a server basis authorizes its content fingerprints to be shared with
+authenticated uploaders. The sender cannot select a path on the remote host.
+The `basis_bytes`, `repeat_bytes`, `zero_bytes`, `literal_bytes` and
+`resumed_bytes` fields show where the output came from.
+
 ### Resume
 
 Rerun the same send/receive command. Keep the hidden partial and journal
@@ -139,15 +171,19 @@ reuse. See [HTTP behavior](docs/HTTP.md).
 
 ## Measured results
 
-Local 1 GiB tests reached a median **1,436 MiB/s with TLS and four lanes**,
-compared with **530 MiB/s with one lane**, including verification and final
-receiver synchronization. Eight plaintext lanes reached **1,638 MiB/s**.
-These are same-host loopback measurements with warm source cache on the
-workspace filesystem, not physical-network claims.
+A 96 MiB revision with scattered edits took **0.310 s** versus **8.089 s**
+for SRP/1 on a shared 12 MiB/s link, a **26.14×** speedup with the previous
+file already on the receiver. A fresh 1 GiB sparse image took **0.063 s**
+versus **0.834 s** on loopback, a **13.27×** speedup without a basis. Dense
+pseudorandom first copies measured **1.63×** on direct loopback and **1.00×**
+on the capped link. These are medians of three runs per version including
+verification and durable commit on one Linux host.
 
-In a separate HTTP fixture capped at 4 MiB/s per connection, a 32 MiB download
-took a median **2.07 s with four Shard Rush requests** versus **8.05 s with curl**.
-[Raw results, methodology and limits](docs/BENCHMARKS.md).
+The [SRP/2 benchmark report](docs/SRP2-BENCHMARKS.md) compares the published
+0.1.0 executable against 0.2.0 with identical TLS, concurrency, compression
+and durability settings. It includes dense first copies, sparse images, local
+basis files with scattered edits, and files shifted by a header insertion.
+The [SRP/1 and public HTTP measurements](docs/BENCHMARKS.md) remain available.
 
 ## Tune for your path
 
@@ -194,14 +230,12 @@ python3 benchmarks/run.py --help
 Tests use real local client/server processes and independent conventional
 file hashes. They cover boundary sizes, parallel push/pull, TLS, rejected
 credentials, interrupted transfers, resume and malformed HTTP responses.
-The final local gate passed 17 native checks and 50 integration tests;
-see [release validation](docs/VALIDATION.md).
+See [SRP/2 validation](docs/SRP2.md#validation) and the [0.1.0 validation record](docs/VALIDATION.md).
 The benchmark harness generates fixtures outside the timed interval and
 records multiple repetitions with the same verification/durability policy.
 
-Read [measured results and limitations](docs/BENCHMARKS.md),
-[protocol specification](docs/PROTOCOL.md), and
-[research decisions](docs/RESEARCH.md). Loopback results are local software
+Read [SRP/2 benchmarks](docs/SRP2-BENCHMARKS.md), the [SRP/2 specification](docs/SRP2.md),
+the [SRP/1 specification](docs/PROTOCOL.md) and [research decisions](docs/RESEARCH.md). Loopback results are local software
 measurements and do not prove which tool wins on your WAN.
 
 ## Scope

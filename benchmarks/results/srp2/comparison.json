@@ -1,0 +1,1214 @@
+{
+  "recorded_utc": "2026-12-01T16:56:24.711399+00:00",
+  "versions": {
+    "1": {
+      "sha256": "cfaeda9b9426cbaec52f8b18f6d7f57ce7b7a16bb565900a885f5121e48dcaa2",
+      "version": "Shard Rush 0.1.0 (SRP/1)\nCopyright (c) 2026 Blaine Bouvier | CPAL-1.0\nhttps://github.com/WebWalker3D/Shard-Rush\nOpenSSL 3.5.9 29 Sep 2026\nlibcurl 8.14.1 (HTTP/2 yes, HTTP/3 yes)\nzstd 1.5.7"
+    },
+    "2": {
+      "sha256": "a47c6486f2d0f27e5698e17ecb6998ecd53a7eee1ad59d46cd3bff1a841bad0a",
+      "version": "Shard Rush 0.2.0 (SRP/2, SRP/1 compatible)\nCopyright (c) 2026 Blaine Bouvier | CPAL-1.0\nhttps://github.com/WebWalker3D/Shard-Rush\nOpenSSL 3.5.9 29 Sep 2026\nlibcurl 8.14.1 (HTTP/2 yes, HTTP/3 yes)\nzstd 1.5.7"
+    }
+  },
+  "environment": {
+    "kernel": "6.18.64",
+    "machine": "x86_64",
+    "visible_cpus": 9,
+    "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+    "filesystem": "ext4"
+  },
+  "settings": {
+    "repeats": 3,
+    "shaped_mib": 96,
+    "rate_mib_s": 12,
+    "direct_mib": 1024,
+    "scenarios": [
+      "capped_fresh",
+      "capped_delta",
+      "capped_shift",
+      "direct_fresh",
+      "direct_sparse"
+    ],
+    "streams": 4,
+    "chunk_bytes": 4194304,
+    "window": 4,
+    "compression": "auto",
+    "tls": "1.3",
+    "random_seed": 59518,
+    "cache": "buffered, synchronized reusable inputs, no cache eviction"
+  },
+  "fixtures": {
+    "capped_fresh": {
+      "source_sha256": "61560579057b1a34881fcb1a706a06f62ad7716d5e5f4c1775cfb6a89ae84205",
+      "allocated_source_bytes": 100663296
+    },
+    "capped_delta": {
+      "source_sha256": "fdacb23e4e596138eec23b6e8b0558f072049bc1f75d641cfb7b841837e9c7e2",
+      "allocated_source_bytes": 100663296,
+      "basis_sha256": "61560579057b1a34881fcb1a706a06f62ad7716d5e5f4c1775cfb6a89ae84205",
+      "changed_bytes": 1048576,
+      "change_block_bytes": 65536,
+      "change_stride_blocks": 97
+    },
+    "capped_shift": {
+      "source_sha256": "1282b6ef656eda532ec22e715f2d732460741e01b86ddbfb73746563a4d6ff9f",
+      "allocated_source_bytes": 100667392,
+      "basis_sha256": "61560579057b1a34881fcb1a706a06f62ad7716d5e5f4c1775cfb6a89ae84205",
+      "inserted_bytes": 137,
+      "insertion_offset": 1048576
+    },
+    "direct_fresh": {
+      "source_sha256": "f4cf84f801bc13c0ccf5e43ba60ec588fec6b8444db0fdbe5ae2e09ed22c73ae",
+      "allocated_source_bytes": 1073745920
+    },
+    "direct_sparse": {
+      "source_sha256": "24da85327dd71f128ff17d9e3768e1a103e1ad15c87d33e827ff454dd88c01ff",
+      "allocated_source_bytes": 12582912,
+      "extent_bytes": 4194304,
+      "extent_indices": [
+        133,
+        168,
+        211
+      ],
+      "populated_bytes": 12582912
+    }
+  },
+  "runs": [
+    {
+      "scenario": "direct_sparse",
+      "protocol": 2,
+      "seconds": 0.06566367800002126,
+      "logical_mib_s": 15594.618382474226,
+      "sha256": "24da85327dd71f128ff17d9e3768e1a103e1ad15c87d33e827ff454dd88c01ff",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 12582912,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 0,
+        "repeat_bytes": 0,
+        "zero_bytes": 1061158912,
+        "literal_bytes": 12582912,
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 12603648,
+        "resumed_bytes": 0,
+        "seconds": 0.0564029,
+        "mib_per_second": 18155.1,
+        "streams": 4,
+        "manifest_sha256": "e8b234d1f549b4e7c6e4e4a1b0760da46f03d7afffa7c10a3dd1ac9084e72228"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.030730999999999998,
+        "client_system_cpu_seconds": 0.030858999999999998,
+        "server_cpu_seconds": 0.07,
+        "sampled_client_peak_rss_kib": 11980,
+        "sampled_server_peak_rss_kib": 22856
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "direct_sparse",
+      "protocol": 1,
+      "seconds": 1.357991926000011,
+      "logical_mib_s": 754.0545568751722,
+      "sha256": "24da85327dd71f128ff17d9e3768e1a103e1ad15c87d33e827ff454dd88c01ff",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 1073745920,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 12636487,
+        "resumed_bytes": 0,
+        "seconds": 1.34419,
+        "mib_per_second": 761.798,
+        "streams": 4,
+        "manifest_sha256": "03283b6244528d745df124aaddfb74c23ded6c4cf289877f1f51615b301fe974"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 1.13211,
+        "client_system_cpu_seconds": 1.209295,
+        "server_cpu_seconds": 2.3,
+        "sampled_client_peak_rss_kib": 43168,
+        "sampled_server_peak_rss_kib": 26568
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "capped_delta",
+      "protocol": 1,
+      "seconds": 8.09557756099997,
+      "logical_mib_s": 11.85832626228857,
+      "sha256": "fdacb23e4e596138eec23b6e8b0558f072049bc1f75d641cfb7b841837e9c7e2",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 100811100,
+        "to_sender": 14931
+      },
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 100664832,
+        "resumed_bytes": 0,
+        "seconds": 8.07945,
+        "mib_per_second": 11.882,
+        "streams": 4,
+        "manifest_sha256": "8bb45cc4b175503ee149fce733648d40087d5e2b818a7468ac69683be0ae3a84"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.10412900000000036,
+        "client_system_cpu_seconds": 0.4715180000000001,
+        "server_cpu_seconds": 0.39999999999999997,
+        "sampled_client_peak_rss_kib": 26860,
+        "sampled_server_peak_rss_kib": 11140
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "capped_delta",
+      "protocol": 2,
+      "seconds": 0.33826936100001603,
+      "logical_mib_s": 283.7975030200724,
+      "sha256": "fdacb23e4e596138eec23b6e8b0558f072049bc1f75d641cfb7b841837e9c7e2",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 2401806,
+        "to_sender": 89714
+      },
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 98304113,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 2359183,
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 2462273,
+        "resumed_bytes": 0,
+        "seconds": 0.32772,
+        "mib_per_second": 292.933,
+        "streams": 4,
+        "manifest_sha256": "01e3afe33711494822426c1f70e7ac2991aa6c15f8cea0fb478969f6139545bb"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.15448800000000018,
+        "client_system_cpu_seconds": 0.05203099999999994,
+        "server_cpu_seconds": 0.44,
+        "sampled_client_peak_rss_kib": 26352,
+        "sampled_server_peak_rss_kib": 26816
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "capped_shift",
+      "protocol": 1,
+      "seconds": 8.095789938999985,
+      "logical_mib_s": 11.858031319577389,
+      "sha256": "1282b6ef656eda532ec22e715f2d732460741e01b86ddbfb73746563a4d6ff9f",
+      "size_bytes": 100663433,
+      "verified": true,
+      "allocated_destination_bytes": 100667392,
+      "tls_stream_bytes": {
+        "to_receiver": 100811444,
+        "to_sender": 15105
+      },
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 100663433,
+        "logical_bytes": 100663433,
+        "wire_bytes": 100665033,
+        "resumed_bytes": 0,
+        "seconds": 8.08266,
+        "mib_per_second": 11.8773,
+        "streams": 4,
+        "manifest_sha256": "da1e64181a2292643d0e65f2cabb65d96555526a579178602dac792dadb49ecb"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.15593600000000052,
+        "client_system_cpu_seconds": 0.33359300000000003,
+        "server_cpu_seconds": 0.46,
+        "sampled_client_peak_rss_kib": 26864,
+        "sampled_server_peak_rss_kib": 11136
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "capped_shift",
+      "protocol": 2,
+      "seconds": 0.32808574400002044,
+      "logical_mib_s": 292.60683345441356,
+      "sha256": "1282b6ef656eda532ec22e715f2d732460741e01b86ddbfb73746563a4d6ff9f",
+      "size_bytes": 100663433,
+      "verified": true,
+      "allocated_destination_bytes": 100667392,
+      "tls_stream_bytes": {
+        "to_receiver": 2195040,
+        "to_sender": 89837
+      },
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 98511636,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 2151797,
+        "direction": "send",
+        "bytes": 100663433,
+        "logical_bytes": 100663433,
+        "wire_bytes": 2255286,
+        "resumed_bytes": 0,
+        "seconds": 0.314905,
+        "mib_per_second": 304.854,
+        "streams": 4,
+        "manifest_sha256": "578cc39593cbc584fc8566143c0aa9300d9f181f31121e27c1f4e46fbd17a30c"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.17895400000000006,
+        "client_system_cpu_seconds": 0.20023899999999983,
+        "server_cpu_seconds": 0.39999999999999997,
+        "sampled_client_peak_rss_kib": 27068,
+        "sampled_server_peak_rss_kib": 26888
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "direct_fresh",
+      "protocol": 1,
+      "seconds": 0.798053944000003,
+      "logical_mib_s": 1283.1212823377716,
+      "sha256": "f4cf84f801bc13c0ccf5e43ba60ec588fec6b8444db0fdbe5ae2e09ed22c73ae",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 1073745920,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 1073758208,
+        "resumed_bytes": 0,
+        "seconds": 0.78546,
+        "mib_per_second": 1303.69,
+        "streams": 4,
+        "manifest_sha256": "041f7ff8d9548d7bff76c2838b698f7b630b50f4d02fad493044a867ef03c9b3"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 1.1320050000000004,
+        "client_system_cpu_seconds": 0.739185,
+        "server_cpu_seconds": 2.0500000000000003,
+        "sampled_client_peak_rss_kib": 26860,
+        "sampled_server_peak_rss_kib": 11104
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "direct_fresh",
+      "protocol": 2,
+      "seconds": 0.6456371339999691,
+      "logical_mib_s": 1586.0302112053687,
+      "sha256": "f4cf84f801bc13c0ccf5e43ba60ec588fec6b8444db0fdbe5ae2e09ed22c73ae",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 1073745920,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 0,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 1073741824,
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 1073762560,
+        "resumed_bytes": 0,
+        "seconds": 0.63669,
+        "mib_per_second": 1608.32,
+        "streams": 4,
+        "manifest_sha256": "8237cc2c2cfabea8a2c2aabb892f4cbc57865ed74076046aecafead95c1f50a4"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.9513600000000002,
+        "client_system_cpu_seconds": 0.7679269999999994,
+        "server_cpu_seconds": 1.3699999999999999,
+        "sampled_client_peak_rss_kib": 26876,
+        "sampled_server_peak_rss_kib": 26768
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "capped_fresh",
+      "protocol": 1,
+      "seconds": 8.101842777000002,
+      "logical_mib_s": 11.849156129335238,
+      "sha256": "61560579057b1a34881fcb1a706a06f62ad7716d5e5f4c1775cfb6a89ae84205",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 100811100,
+        "to_sender": 14932
+      },
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 100664832,
+        "resumed_bytes": 0,
+        "seconds": 8.08996,
+        "mib_per_second": 11.8666,
+        "streams": 4,
+        "manifest_sha256": "71f93dc36d88d1b90e5014ab626450dd060d8a11e9c4595e3dbba08dc5a81bfe"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.11769800000000075,
+        "client_system_cpu_seconds": 0.19127599999999934,
+        "server_cpu_seconds": 0.45,
+        "sampled_client_peak_rss_kib": 26840,
+        "sampled_server_peak_rss_kib": 11136
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "capped_fresh",
+      "protocol": 2,
+      "seconds": 8.079789154000025,
+      "logical_mib_s": 11.881498164153665,
+      "sha256": "61560579057b1a34881fcb1a706a06f62ad7716d5e5f4c1775cfb6a89ae84205",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 100811693,
+        "to_sender": 13812
+      },
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 0,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 100663296,
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 100665240,
+        "resumed_bytes": 0,
+        "seconds": 8.06587,
+        "mib_per_second": 11.902,
+        "streams": 4,
+        "manifest_sha256": "e756e96ab5ac364ec871cdebcf115c9439f1b915b24413950153deabdbbcfaf5"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.1082749999999999,
+        "client_system_cpu_seconds": 0.0886269999999989,
+        "server_cpu_seconds": 0.33,
+        "sampled_client_peak_rss_kib": 26880,
+        "sampled_server_peak_rss_kib": 26672
+      },
+      "repeat": 1
+    },
+    {
+      "scenario": "direct_sparse",
+      "protocol": 1,
+      "seconds": 0.8339393819999827,
+      "logical_mib_s": 1227.9069943239845,
+      "sha256": "24da85327dd71f128ff17d9e3768e1a103e1ad15c87d33e827ff454dd88c01ff",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 1073745920,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 12636487,
+        "resumed_bytes": 0,
+        "seconds": 0.819956,
+        "mib_per_second": 1248.85,
+        "streams": 4,
+        "manifest_sha256": "03283b6244528d745df124aaddfb74c23ded6c4cf289877f1f51615b301fe974"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 1.0444760000000013,
+        "client_system_cpu_seconds": 1.1232050000000005,
+        "server_cpu_seconds": 1.25,
+        "sampled_client_peak_rss_kib": 40968,
+        "sampled_server_peak_rss_kib": 26568
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "direct_sparse",
+      "protocol": 2,
+      "seconds": 0.05056858900002226,
+      "logical_mib_s": 20249.724586927852,
+      "sha256": "24da85327dd71f128ff17d9e3768e1a103e1ad15c87d33e827ff454dd88c01ff",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 12582912,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 0,
+        "repeat_bytes": 0,
+        "zero_bytes": 1061158912,
+        "literal_bytes": 12582912,
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 12603648,
+        "resumed_bytes": 0,
+        "seconds": 0.0380656,
+        "mib_per_second": 26900.9,
+        "streams": 4,
+        "manifest_sha256": "e8b234d1f549b4e7c6e4e4a1b0760da46f03d7afffa7c10a3dd1ac9084e72228"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.024679000000000784,
+        "client_system_cpu_seconds": 0.04608400000000046,
+        "server_cpu_seconds": 0.04,
+        "sampled_client_peak_rss_kib": 22824,
+        "sampled_server_peak_rss_kib": 12180
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "capped_fresh",
+      "protocol": 2,
+      "seconds": 8.081011880999995,
+      "logical_mib_s": 11.879700390704086,
+      "sha256": "61560579057b1a34881fcb1a706a06f62ad7716d5e5f4c1775cfb6a89ae84205",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 100811693,
+        "to_sender": 13811
+      },
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 0,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 100663296,
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 100665240,
+        "resumed_bytes": 0,
+        "seconds": 8.06966,
+        "mib_per_second": 11.8964,
+        "streams": 4,
+        "manifest_sha256": "e756e96ab5ac364ec871cdebcf115c9439f1b915b24413950153deabdbbcfaf5"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.1265180000000008,
+        "client_system_cpu_seconds": 0.25149299999999997,
+        "server_cpu_seconds": 0.26,
+        "sampled_client_peak_rss_kib": 26820,
+        "sampled_server_peak_rss_kib": 26724
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "capped_fresh",
+      "protocol": 1,
+      "seconds": 8.079367519000016,
+      "logical_mib_s": 11.882118219556117,
+      "sha256": "61560579057b1a34881fcb1a706a06f62ad7716d5e5f4c1775cfb6a89ae84205",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 100811100,
+        "to_sender": 14932
+      },
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 100664832,
+        "resumed_bytes": 0,
+        "seconds": 8.0706,
+        "mib_per_second": 11.895,
+        "streams": 4,
+        "manifest_sha256": "71f93dc36d88d1b90e5014ab626450dd060d8a11e9c4595e3dbba08dc5a81bfe"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.0963030000000007,
+        "client_system_cpu_seconds": 0.11604499999999973,
+        "server_cpu_seconds": 0.34,
+        "sampled_client_peak_rss_kib": 26860,
+        "sampled_server_peak_rss_kib": 11172
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "capped_delta",
+      "protocol": 2,
+      "seconds": 0.30950207099999716,
+      "logical_mib_s": 310.1756304564465,
+      "sha256": "fdacb23e4e596138eec23b6e8b0558f072049bc1f75d641cfb7b841837e9c7e2",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 2401806,
+        "to_sender": 89717
+      },
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 98304113,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 2359183,
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 2462273,
+        "resumed_bytes": 0,
+        "seconds": 0.301403,
+        "mib_per_second": 318.51,
+        "streams": 4,
+        "manifest_sha256": "01e3afe33711494822426c1f70e7ac2991aa6c15f8cea0fb478969f6139545bb"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.17727700000000013,
+        "client_system_cpu_seconds": 0.2299409999999984,
+        "server_cpu_seconds": 0.24,
+        "sampled_client_peak_rss_kib": 27152,
+        "sampled_server_peak_rss_kib": 26848
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "capped_delta",
+      "protocol": 1,
+      "seconds": 8.080672144000005,
+      "logical_mib_s": 11.88019985086032,
+      "sha256": "fdacb23e4e596138eec23b6e8b0558f072049bc1f75d641cfb7b841837e9c7e2",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 100811100,
+        "to_sender": 14929
+      },
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 100664832,
+        "resumed_bytes": 0,
+        "seconds": 8.06947,
+        "mib_per_second": 11.8967,
+        "streams": 4,
+        "manifest_sha256": "8bb45cc4b175503ee149fce733648d40087d5e2b818a7468ac69683be0ae3a84"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.15963499999999975,
+        "client_system_cpu_seconds": 0.09016100000000016,
+        "server_cpu_seconds": 0.44,
+        "sampled_client_peak_rss_kib": 27068,
+        "sampled_server_peak_rss_kib": 11136
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "direct_fresh",
+      "protocol": 2,
+      "seconds": 0.7827815499999815,
+      "logical_mib_s": 1308.1555128631023,
+      "sha256": "f4cf84f801bc13c0ccf5e43ba60ec588fec6b8444db0fdbe5ae2e09ed22c73ae",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 1073745920,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 0,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 1073741824,
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 1073762560,
+        "resumed_bytes": 0,
+        "seconds": 0.763682,
+        "mib_per_second": 1340.87,
+        "streams": 4,
+        "manifest_sha256": "8237cc2c2cfabea8a2c2aabb892f4cbc57865ed74076046aecafead95c1f50a4"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 1.2036800000000003,
+        "client_system_cpu_seconds": 0.9231700000000007,
+        "server_cpu_seconds": 1.85,
+        "sampled_client_peak_rss_kib": 26876,
+        "sampled_server_peak_rss_kib": 26768
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "direct_fresh",
+      "protocol": 1,
+      "seconds": 1.083127133000005,
+      "logical_mib_s": 945.4107175431596,
+      "sha256": "f4cf84f801bc13c0ccf5e43ba60ec588fec6b8444db0fdbe5ae2e09ed22c73ae",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 1073745920,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 1073758208,
+        "resumed_bytes": 0,
+        "seconds": 1.07421,
+        "mib_per_second": 953.258,
+        "streams": 4,
+        "manifest_sha256": "041f7ff8d9548d7bff76c2838b698f7b630b50f4d02fad493044a867ef03c9b3"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.9460449999999998,
+        "client_system_cpu_seconds": 0.6575419999999994,
+        "server_cpu_seconds": 3.04,
+        "sampled_client_peak_rss_kib": 26888,
+        "sampled_server_peak_rss_kib": 11136
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "capped_shift",
+      "protocol": 2,
+      "seconds": 0.2899807960000089,
+      "logical_mib_s": 331.05685610083776,
+      "sha256": "1282b6ef656eda532ec22e715f2d732460741e01b86ddbfb73746563a4d6ff9f",
+      "size_bytes": 100663433,
+      "verified": true,
+      "allocated_destination_bytes": 100667392,
+      "tls_stream_bytes": {
+        "to_receiver": 2195040,
+        "to_sender": 89833
+      },
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 98511636,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 2151797,
+        "direction": "send",
+        "bytes": 100663433,
+        "logical_bytes": 100663433,
+        "wire_bytes": 2255286,
+        "resumed_bytes": 0,
+        "seconds": 0.27969,
+        "mib_per_second": 343.238,
+        "streams": 4,
+        "manifest_sha256": "578cc39593cbc584fc8566143c0aa9300d9f181f31121e27c1f4e46fbd17a30c"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.18313000000000024,
+        "client_system_cpu_seconds": 0.29124900000000054,
+        "server_cpu_seconds": 0.25,
+        "sampled_client_peak_rss_kib": 27116,
+        "sampled_server_peak_rss_kib": 26824
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "capped_shift",
+      "protocol": 1,
+      "seconds": 8.125774481000008,
+      "logical_mib_s": 11.814274550426235,
+      "sha256": "1282b6ef656eda532ec22e715f2d732460741e01b86ddbfb73746563a4d6ff9f",
+      "size_bytes": 100663433,
+      "verified": true,
+      "allocated_destination_bytes": 100667392,
+      "tls_stream_bytes": {
+        "to_receiver": 100811444,
+        "to_sender": 15108
+      },
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 100663433,
+        "logical_bytes": 100663433,
+        "wire_bytes": 100665033,
+        "resumed_bytes": 0,
+        "seconds": 8.11117,
+        "mib_per_second": 11.8355,
+        "streams": 4,
+        "manifest_sha256": "da1e64181a2292643d0e65f2cabb65d96555526a579178602dac792dadb49ecb"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.15825599999999973,
+        "client_system_cpu_seconds": 0.1821710000000003,
+        "server_cpu_seconds": 0.49,
+        "sampled_client_peak_rss_kib": 26864,
+        "sampled_server_peak_rss_kib": 11136
+      },
+      "repeat": 2
+    },
+    {
+      "scenario": "capped_fresh",
+      "protocol": 1,
+      "seconds": 8.07017141099999,
+      "logical_mib_s": 11.89565811069984,
+      "sha256": "61560579057b1a34881fcb1a706a06f62ad7716d5e5f4c1775cfb6a89ae84205",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 100811100,
+        "to_sender": 14931
+      },
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 100664832,
+        "resumed_bytes": 0,
+        "seconds": 8.05977,
+        "mib_per_second": 11.911,
+        "streams": 4,
+        "manifest_sha256": "71f93dc36d88d1b90e5014ab626450dd060d8a11e9c4595e3dbba08dc5a81bfe"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.09859299999999749,
+        "client_system_cpu_seconds": 0.3008670000000002,
+        "server_cpu_seconds": 0.33,
+        "sampled_client_peak_rss_kib": 26860,
+        "sampled_server_peak_rss_kib": 11136
+      },
+      "repeat": 3
+    },
+    {
+      "scenario": "capped_fresh",
+      "protocol": 2,
+      "seconds": 8.071998710999992,
+      "logical_mib_s": 11.892965229191313,
+      "sha256": "61560579057b1a34881fcb1a706a06f62ad7716d5e5f4c1775cfb6a89ae84205",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 100811693,
+        "to_sender": 13810
+      },
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 0,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 100663296,
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 100665240,
+        "resumed_bytes": 0,
+        "seconds": 8.06173,
+        "mib_per_second": 11.9081,
+        "streams": 4,
+        "manifest_sha256": "e756e96ab5ac364ec871cdebcf115c9439f1b915b24413950153deabdbbcfaf5"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.11486099999999766,
+        "client_system_cpu_seconds": 0.1455680000000008,
+        "server_cpu_seconds": 0.34,
+        "sampled_client_peak_rss_kib": 26876,
+        "sampled_server_peak_rss_kib": 26764
+      },
+      "repeat": 3
+    },
+    {
+      "scenario": "capped_shift",
+      "protocol": 1,
+      "seconds": 8.096380285999999,
+      "logical_mib_s": 11.857166692056412,
+      "sha256": "1282b6ef656eda532ec22e715f2d732460741e01b86ddbfb73746563a4d6ff9f",
+      "size_bytes": 100663433,
+      "verified": true,
+      "allocated_destination_bytes": 100667392,
+      "tls_stream_bytes": {
+        "to_receiver": 100811444,
+        "to_sender": 15109
+      },
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 100663433,
+        "logical_bytes": 100663433,
+        "wire_bytes": 100665033,
+        "resumed_bytes": 0,
+        "seconds": 8.08618,
+        "mib_per_second": 11.8721,
+        "streams": 4,
+        "manifest_sha256": "da1e64181a2292643d0e65f2cabb65d96555526a579178602dac792dadb49ecb"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.11041099999999915,
+        "client_system_cpu_seconds": 0.22517299999999807,
+        "server_cpu_seconds": 0.48,
+        "sampled_client_peak_rss_kib": 26864,
+        "sampled_server_peak_rss_kib": 11140
+      },
+      "repeat": 3
+    },
+    {
+      "scenario": "capped_shift",
+      "protocol": 2,
+      "seconds": 0.25476645600008396,
+      "logical_mib_s": 376.8162110531133,
+      "sha256": "1282b6ef656eda532ec22e715f2d732460741e01b86ddbfb73746563a4d6ff9f",
+      "size_bytes": 100663433,
+      "verified": true,
+      "allocated_destination_bytes": 100667392,
+      "tls_stream_bytes": {
+        "to_receiver": 2195040,
+        "to_sender": 89834
+      },
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 98511636,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 2151797,
+        "direction": "send",
+        "bytes": 100663433,
+        "logical_bytes": 100663433,
+        "wire_bytes": 2255286,
+        "resumed_bytes": 0,
+        "seconds": 0.244011,
+        "mib_per_second": 393.425,
+        "streams": 4,
+        "manifest_sha256": "578cc39593cbc584fc8566143c0aa9300d9f181f31121e27c1f4e46fbd17a30c"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.19118699999999933,
+        "client_system_cpu_seconds": 0.03740800000000277,
+        "server_cpu_seconds": 0.25,
+        "sampled_client_peak_rss_kib": 27136,
+        "sampled_server_peak_rss_kib": 26892
+      },
+      "repeat": 3
+    },
+    {
+      "scenario": "direct_fresh",
+      "protocol": 1,
+      "seconds": 1.280486083000028,
+      "logical_mib_s": 799.6963134506614,
+      "sha256": "f4cf84f801bc13c0ccf5e43ba60ec588fec6b8444db0fdbe5ae2e09ed22c73ae",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 1073745920,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 1073758208,
+        "resumed_bytes": 0,
+        "seconds": 1.27117,
+        "mib_per_second": 805.555,
+        "streams": 4,
+        "manifest_sha256": "041f7ff8d9548d7bff76c2838b698f7b630b50f4d02fad493044a867ef03c9b3"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 1.0191519999999983,
+        "client_system_cpu_seconds": 0.7294289999999997,
+        "server_cpu_seconds": 3.98,
+        "sampled_client_peak_rss_kib": 26892,
+        "sampled_server_peak_rss_kib": 11076
+      },
+      "repeat": 3
+    },
+    {
+      "scenario": "direct_fresh",
+      "protocol": 2,
+      "seconds": 0.6657362639999747,
+      "logical_mib_s": 1538.146643608465,
+      "sha256": "f4cf84f801bc13c0ccf5e43ba60ec588fec6b8444db0fdbe5ae2e09ed22c73ae",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 1073745920,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 0,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 1073741824,
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 1073762560,
+        "resumed_bytes": 0,
+        "seconds": 0.62409,
+        "mib_per_second": 1640.79,
+        "streams": 4,
+        "manifest_sha256": "8237cc2c2cfabea8a2c2aabb892f4cbc57865ed74076046aecafead95c1f50a4"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.9709350000000008,
+        "client_system_cpu_seconds": 0.8474310000000003,
+        "server_cpu_seconds": 1.41,
+        "sampled_client_peak_rss_kib": 26944,
+        "sampled_server_peak_rss_kib": 26704
+      },
+      "repeat": 3
+    },
+    {
+      "scenario": "capped_delta",
+      "protocol": 1,
+      "seconds": 8.089427236000006,
+      "logical_mib_s": 11.867342050222742,
+      "sha256": "fdacb23e4e596138eec23b6e8b0558f072049bc1f75d641cfb7b841837e9c7e2",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 100811100,
+        "to_sender": 14933
+      },
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 100664832,
+        "resumed_bytes": 0,
+        "seconds": 8.07525,
+        "mib_per_second": 11.8882,
+        "streams": 4,
+        "manifest_sha256": "8bb45cc4b175503ee149fce733648d40087d5e2b818a7468ac69683be0ae3a84"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.1580370000000002,
+        "client_system_cpu_seconds": 0.3022059999999982,
+        "server_cpu_seconds": 0.43,
+        "sampled_client_peak_rss_kib": 26860,
+        "sampled_server_peak_rss_kib": 11136
+      },
+      "repeat": 3
+    },
+    {
+      "scenario": "capped_delta",
+      "protocol": 2,
+      "seconds": 0.28974281199998586,
+      "logical_mib_s": 331.32832299565274,
+      "sha256": "fdacb23e4e596138eec23b6e8b0558f072049bc1f75d641cfb7b841837e9c7e2",
+      "size_bytes": 100663296,
+      "verified": true,
+      "allocated_destination_bytes": 100663296,
+      "tls_stream_bytes": {
+        "to_receiver": 2401806,
+        "to_sender": 89717
+      },
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 98304113,
+        "repeat_bytes": 0,
+        "zero_bytes": 0,
+        "literal_bytes": 2359183,
+        "direction": "send",
+        "bytes": 100663296,
+        "logical_bytes": 100663296,
+        "wire_bytes": 2462273,
+        "resumed_bytes": 0,
+        "seconds": 0.279935,
+        "mib_per_second": 342.936,
+        "streams": 4,
+        "manifest_sha256": "01e3afe33711494822426c1f70e7ac2991aa6c15f8cea0fb478969f6139545bb"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.17332599999999942,
+        "client_system_cpu_seconds": 0.09252400000000094,
+        "server_cpu_seconds": 0.27,
+        "sampled_client_peak_rss_kib": 27024,
+        "sampled_server_peak_rss_kib": 26888
+      },
+      "repeat": 3
+    },
+    {
+      "scenario": "direct_sparse",
+      "protocol": 2,
+      "seconds": 0.06285257699994418,
+      "logical_mib_s": 16292.09252630818,
+      "sha256": "24da85327dd71f128ff17d9e3768e1a103e1ad15c87d33e827ff454dd88c01ff",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 12582912,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "protocol": 2,
+        "basis_bytes": 0,
+        "repeat_bytes": 0,
+        "zero_bytes": 1061158912,
+        "literal_bytes": 12582912,
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 12603648,
+        "resumed_bytes": 0,
+        "seconds": 0.0534844,
+        "mib_per_second": 19145.8,
+        "streams": 4,
+        "manifest_sha256": "e8b234d1f549b4e7c6e4e4a1b0760da46f03d7afffa7c10a3dd1ac9084e72228"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.035077000000001135,
+        "client_system_cpu_seconds": 0.057385999999997495,
+        "server_cpu_seconds": 0.09,
+        "sampled_client_peak_rss_kib": 22904,
+        "sampled_server_peak_rss_kib": 19996
+      },
+      "repeat": 3
+    },
+    {
+      "scenario": "direct_sparse",
+      "protocol": 1,
+      "seconds": 0.8326626919999853,
+      "logical_mib_s": 1229.7896973628524,
+      "sha256": "24da85327dd71f128ff17d9e3768e1a103e1ad15c87d33e827ff454dd88c01ff",
+      "size_bytes": 1073741824,
+      "verified": true,
+      "allocated_destination_bytes": 1073745920,
+      "tls_stream_bytes": null,
+      "cli_metrics": {
+        "direction": "send",
+        "bytes": 1073741824,
+        "logical_bytes": 1073741824,
+        "wire_bytes": 12636487,
+        "resumed_bytes": 0,
+        "seconds": 0.822116,
+        "mib_per_second": 1245.57,
+        "streams": 4,
+        "manifest_sha256": "03283b6244528d745df124aaddfb74c23ded6c4cf289877f1f51615b301fe974"
+      },
+      "resource_usage": {
+        "client_user_cpu_seconds": 0.9711769999999973,
+        "client_system_cpu_seconds": 1.3535779999999988,
+        "server_cpu_seconds": 1.05,
+        "sampled_client_peak_rss_kib": 42208,
+        "sampled_server_peak_rss_kib": 26596
+      },
+      "repeat": 3
+    }
+  ],
+  "summary": {
+    "direct_sparse": {
+      "1": {
+        "median_s": 0.8339393819999827,
+        "range_s": [
+          0.8326626919999853,
+          1.357991926000011
+        ],
+        "median_logical_mib_s": 1227.9069943239845,
+        "median_tls_stream_bytes": null
+      },
+      "2": {
+        "median_s": 0.06285257699994418,
+        "range_s": [
+          0.05056858900002226,
+          0.06566367800002126
+        ],
+        "median_logical_mib_s": 16292.09252630818,
+        "median_tls_stream_bytes": null
+      },
+      "wall_speedup": 13.268181223511702
+    },
+    "capped_delta": {
+      "1": {
+        "median_s": 8.089427236000006,
+        "range_s": [
+          8.080672144000005,
+          8.09557756099997
+        ],
+        "median_logical_mib_s": 11.867342050222742,
+        "median_tls_stream_bytes": 100826031
+      },
+      "2": {
+        "median_s": 0.30950207099999716,
+        "range_s": [
+          0.28974281199998586,
+          0.33826936100001603
+        ],
+        "median_logical_mib_s": 310.1756304564465,
+        "median_tls_stream_bytes": 2491523
+      },
+      "wall_speedup": 26.13690825997762
+    },
+    "capped_shift": {
+      "1": {
+        "median_s": 8.096380285999999,
+        "range_s": [
+          8.095789938999985,
+          8.125774481000008
+        ],
+        "median_logical_mib_s": 11.857166692056412,
+        "median_tls_stream_bytes": 100826552
+      },
+      "2": {
+        "median_s": 0.2899807960000089,
+        "range_s": [
+          0.25476645600008396,
+          0.32808574400002044
+        ],
+        "median_logical_mib_s": 331.05685610083776,
+        "median_tls_stream_bytes": 2284874
+      },
+      "wall_speedup": 27.920401618594596
+    },
+    "direct_fresh": {
+      "1": {
+        "median_s": 1.083127133000005,
+        "range_s": [
+          0.798053944000003,
+          1.280486083000028
+        ],
+        "median_logical_mib_s": 945.4107175431596,
+        "median_tls_stream_bytes": null
+      },
+      "2": {
+        "median_s": 0.6657362639999747,
+        "range_s": [
+          0.6456371339999691,
+          0.7827815499999815
+        ],
+        "median_logical_mib_s": 1538.146643608465,
+        "median_tls_stream_bytes": null
+      },
+      "wall_speedup": 1.6269612931886885
+    },
+    "capped_fresh": {
+      "1": {
+        "median_s": 8.079367519000016,
+        "range_s": [
+          8.07017141099999,
+          8.101842777000002
+        ],
+        "median_logical_mib_s": 11.882118219556117,
+        "median_tls_stream_bytes": 100826032
+      },
+      "2": {
+        "median_s": 8.079789154000025,
+        "range_s": [
+          8.071998710999992,
+          8.081011880999995
+        ],
+        "median_logical_mib_s": 11.881498164153665,
+        "median_tls_stream_bytes": 100825504
+      },
+      "wall_speedup": 0.999947816088765
+    }
+  }
+}

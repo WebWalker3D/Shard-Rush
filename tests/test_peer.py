@@ -53,7 +53,7 @@ class PeerIntegrationTests(unittest.TestCase):
     ) -> list[str]:
         server = self.tls if tls else self.plain
         return [
-            "--port", str(server.port if port is None else port),
+            "--protocol", "1", "--port", str(server.port if port is None else port),
             "--token-file", str(self.token), "--streams", streams,
             "--max-streams", "8", "--chunk-size", chunk, "--window", "4",
             "--compression", compression, "--timeout", "10", "--json", "--quiet",

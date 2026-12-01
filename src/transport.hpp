@@ -79,7 +79,7 @@ public:
 struct Header {uint8_t type=0; uint16_t flags=0; uint64_t id=0,offset=0,length=0;};
 struct Frame {Header header; Bytes payload;};
 struct TransportOptions {
-  bool plain=false;
+  bool plain=false, advertise_v2=true;
   std::string token, cert, key, pin, ca, congestion;
   int timeout=60;
 };
@@ -87,6 +87,8 @@ TransportOptions transport_options(const Options& options, bool server);
 class Channel {
   Fd fd_; SSL_CTX* ctx_=nullptr; SSL* ssl_=nullptr;
   int timeout_=60;
+  uint8_t version_=1;
+  bool peer_v2_=false;
   double absolute_deadline_=0;
   double io_deadline() const;
   void wait_io(short events,double deadline);
@@ -96,6 +98,9 @@ public:
   Channel(const Channel&)=delete; Channel& operator=(const Channel&)=delete;
   int fd() const {return fd_.get();}
   bool encrypted() const {return ssl_!=nullptr;}
+  void use_v2() {version_=2;}
+  void set_peer_v2(bool value) {peer_v2_=value;}
+  bool peer_v2() const {return peer_v2_;}
   void set_timeout(int seconds) {timeout_=seconds;}
   void set_deadline(double deadline) {absolute_deadline_=deadline;}
   void setup_tls(const TransportOptions& options,bool server,const std::string& host="");

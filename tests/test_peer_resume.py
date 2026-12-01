@@ -178,7 +178,7 @@ ssize_t pread64(int fd, void* data, size_t size, off64_t offset) {
         with patch.dict(os.environ, {"LD_PRELOAD": str(self.preload), "SR_TEST_SLOW_SUFFIX": ".srp.part"}):
             server = Server(self.binary, remote, self.token, timeout=1)
         with server:
-            result = run_cli(self.binary, ["send", str(source), HOST, "--name", "target", "--port", str(server.port),
+            result = run_cli(self.binary, ["send", str(source), HOST, "--protocol", "1", "--name", "target", "--port", str(server.port),
                 "--plain", "--token-file", str(self.token), "--timeout", "1", "--streams", "1", "--window", "1",
                 "--chunk-size", "4MiB", "--compression", "off", "--json", "--quiet"], timeout=10)
             self.assertEqual(result.returncode, 0, result.diagnostic())
