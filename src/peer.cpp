@@ -13,6 +13,8 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <set>
 #include <sys/file.h>
@@ -227,6 +229,7 @@ struct Transfer {
   std::string failure;
   std::set<int> lane_fds;
   std::set<uint32_t> lane_ids;
+  uint64_t retired_progress=0;
   uint64_t cursor=0;
   std::atomic<uint64_t> verified{0},verified_count{0},wire{0},resumed{0};
   std::atomic<uint32_t> lanes{0},live{0};
@@ -254,7 +257,29 @@ struct Transfer {
     lane_fds.insert(fd); ++lanes; ++live;
   }
   void remove_lane(int fd) {
-    std::lock_guard<std::mutex> l(mutex); lane_fds.erase(fd); --live; changed.notify_all();
+    std::lock_guard<std::mutex> l(mutex);
+    retired_progress+=socket_progress(fd).bytes;
+    lane_fds.erase(fd); --live; changed.notify_all();
+  }
+  struct Progress {uint64_t bytes=0; double rtt=0;};
+  // Kernel byte counts move continuously, unlike shard verification, which
+  // advances a whole shard at a time and makes one-second samples noisy.
+  static Progress socket_progress(int fd) {
+    struct tcp_info info{};
+    socklen_t length=sizeof(info);
+    if(getsockopt(fd,IPPROTO_TCP,TCP_INFO,&info,&length)<0 ||
+       length<offsetof(struct tcp_info,tcpi_bytes_received)+sizeof(info.tcpi_bytes_received))
+      return {};
+    return {info.tcpi_bytes_acked+info.tcpi_bytes_received,info.tcpi_rtt/1e6};
+  }
+  Progress transport_progress() {
+    std::lock_guard<std::mutex> l(mutex);
+    Progress total{retired_progress,0};
+    for(int fd:lane_fds) {
+      auto p=socket_progress(fd);
+      total.bytes+=p.bytes; total.rtt=std::max(total.rtt,p.rtt);
+    }
+    return total;
   }
   bool complete() const {return verified_count.load()==g.count;}
   std::vector<uint64_t> grant(uint32_t limit=MaxWindow) {
@@ -557,10 +582,11 @@ void recipe_receiver(Channel& ch,Transfer& t,uint32_t lane_id) {
   for(;;) {
     t.check();
     while(!retire && !exhausted && pending.size()<depth) {
-      // Share the tail across lanes, including lanes still authenticating.
+      // Leave ungranted work for every lane the peer may still add, including
+      // lanes still authenticating, rather than queueing it on the first lanes.
       uint64_t remaining=t.g.count-t.verified_count.load();
       auto sharing=uint32_t(std::max<uint64_t>(1,std::min<uint64_t>(t.cfg.window,
-          remaining/(depth*std::max<uint32_t>(1,t.cfg.initial)))));
+          remaining/(depth*std::max(t.cfg.maximum,t.cfg.initial)))));
       auto ids=t.grant(sharing);
       if(ids.empty()) {exhausted=true;break;}
       ch.send(Batch,++sequence,0,batch_payload(ids));
@@ -628,26 +654,53 @@ void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t
   };
   uint32_t initial=std::min<uint64_t>(t->cfg.initial,t->g.count-t->verified_count.load());
   for(uint32_t i=0;i<initial;++i)launch();
-  double previous_time=monotonic_seconds(),previous_rate=0;
-  uint64_t previous_bytes=t->verified.load();
-  bool probing=t->cfg.automatic;
-  // Work grants, rather than payload buffers, cover the application window.
+  // Automatic lanes probe in doubling steps. Each step settles before it is
+  // measured, so lanes still authenticating or ramping up on a long path are
+  // not judged early. A step stays only if it adds at least 10% throughput.
+  bool probing=t->cfg.automatic && launched<t->cfg.maximum;
+  bool kernel_counts=true;
+  uint32_t kept=launched;
+  double kept_rate=0;
+  double phase_start=monotonic_seconds(),window_start=0;
+  uint64_t window_bytes=0,window_verified=0;
+  bool measuring=false;
+  auto progress_bytes=[&](const Transfer::Progress& p) {
+    return kernel_counts ? p.bytes : t->verified.load();
+  };
   for(;;) {
     std::unique_lock<std::mutex> lock(t->mutex);
     t->changed.wait_for(lock,std::chrono::milliseconds(100));lock.unlock();
     if(t->aborted || (t->complete() && t->live==0)) break;
     auto now=monotonic_seconds();
-    if(probing && now-previous_time>=1.0) {
-      auto bytes=t->verified.load();double rate=double(bytes-previous_bytes)/(now-previous_time);
-      if(previous_rate>0 && rate<previous_rate*1.05) {
-        probing=false;
-        // The newest lane drains its batch, then performs the normal end exchange.
-        t->desired_lanes=std::max<uint32_t>(1,launched-1);
+    if(probing) {
+      auto p=t->transport_progress();
+      // New lanes need several round trips for TCP, TLS and authentication
+      // before they carry data; the measurement window then spans at least 1 s.
+      const double settle=std::max(0.5,4*p.rtt),period=std::max(1.0,4*p.rtt);
+      if(!measuring && now-phase_start>=settle) {
+        measuring=true;window_start=now;window_bytes=progress_bytes(p);window_verified=t->verified.load();
+      } else if(measuring && now-window_start>=period) {
+        // Fall back to verified bytes if this kernel does not report TCP byte counts.
+        if(kernel_counts && p.bytes==window_bytes && t->verified.load()>window_verified) {
+          kernel_counts=false;
+          measuring=false;phase_start=now;
+          continue;
+        }
+        double rate=double(progress_bytes(p)-window_bytes)/(now-window_start);
+        measuring=false;phase_start=now;
+        if(kept_rate>0 && rate<kept_rate*1.10) {
+          probing=false;
+          // The added lanes drain their batches, then perform the normal end exchange.
+          t->desired_lanes=kept;
+        } else {
+          kept=launched;kept_rate=rate;
+          double remaining=double(t->g.size-t->verified.load());
+          if(launched<t->cfg.maximum && rate>0 && remaining>rate*(settle+period)) {
+            uint32_t add=std::min(launched,t->cfg.maximum-launched);
+            for(uint32_t i=0;i<add;++i)launch();
+          } else probing=false;
+        }
       }
-      if(probing && rate>0 && launched<t->cfg.maximum && double(t->g.size-bytes)>rate) {
-        previous_rate=rate;launch();
-      }
-      previous_time=now;previous_bytes=bytes;
     }
     // All successful workers finish only after the receiver exhausts its queue.
     if(t->live==0 && t->lanes==launched && !t->complete()) {t->fail("data lanes ended before file completion");break;}

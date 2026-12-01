@@ -356,3 +356,74 @@ class SharedRateRelay(ThrottledRelay):
                 destination.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
+
+
+class LongPathRelay(ThrottledRelay):
+    """Synthetic long path: a per-connection rate cap plus fixed one-way delay.
+
+    Each TCP lane is limited independently, as a flow on a high-latency path is
+    limited by its own congestion window, so added lanes add capacity. Buffering
+    per direction is bounded so senders still see backpressure. This is a
+    controller test fixture, not a model of real congestion or packet loss.
+    """
+
+    def __init__(self, upstream_port: int, bytes_per_second: int, delay: float, buffer: int = 512 * 1024):
+        self.delay = delay
+        self.buffer = buffer
+        super().__init__(upstream_port, bytes_per_second)
+
+    def _pipe(self, source: socket.socket, destination: socket.socket) -> None:
+        import collections
+        queue: collections.deque[tuple[float, bytes]] = collections.deque()
+        queued = 0
+        condition = threading.Condition()
+        finished = threading.Event()
+
+        def writer() -> None:
+            nonlocal queued
+            next_send = time.monotonic()
+            try:
+                while True:
+                    with condition:
+                        while not queue and not finished.is_set() and not self.stopped.is_set():
+                            condition.wait(0.1)
+                        if not queue:
+                            return
+                        due, data = queue[0]
+                    wait = max(due, next_send) - time.monotonic()
+                    if wait > 0 and self.stopped.wait(wait):
+                        return
+                    destination.sendall(data)
+                    next_send = max(next_send, time.monotonic()) + len(data) / self.bytes_per_second
+                    with condition:
+                        queue.popleft()
+                        queued -= len(data)
+                        condition.notify_all()
+            except OSError:
+                pass
+            finally:
+                try:
+                    destination.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        try:
+            while not self.stopped.is_set():
+                data = source.recv(32 * 1024)
+                if not data:
+                    break
+                with condition:
+                    while queued >= self.buffer and not self.stopped.is_set():
+                        condition.wait(0.1)
+                    queue.append((time.monotonic() + self.delay, data))
+                    queued += len(data)
+                    condition.notify_all()
+        except OSError:
+            pass
+        finally:
+            finished.set()
+            with condition:
+                condition.notify_all()
+            thread.join(timeout=30)

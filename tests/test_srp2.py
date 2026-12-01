@@ -12,6 +12,7 @@ import threading
 import unittest
 
 from peer_support import (
+    LongPathRelay,
     DEFAULT_BINARY, HOST, FaultRelay, Server, SharedRateRelay, ThrottledRelay, create_credentials, digest_file,
     run_cli, write_fixture,
 )
@@ -117,6 +118,21 @@ class Srp2Tests(unittest.TestCase):
                 metrics = self.assert_published(result, source, self.remote / leaf)
                 if size >= BLOCK:
                     self.assertEqual(metrics["literal_bytes"], size, metrics)
+
+    def test_auto_streams_scale_on_long_path(self):
+        # Each lane is capped independently and delayed, as flows on a long
+        # path are, so added lanes add capacity. Automatic mode must find that.
+        source = self.root / "served"
+        write_fixture(source, 96 * MIB, seed=96)
+        (self.remote / "served").write_bytes(source.read_bytes())
+        server = self.server()
+        output = self.root / "pulled"
+        with LongPathRelay(server.port, 3 * MIB, 0.06) as relay:
+            options = self.options(relay.port, streams="auto", window=8)
+            result = run_cli(self.binary, ["receive", HOST, "served", "--output", str(output),
+                                           "--max-streams", "8", *options], timeout=120)
+        metrics = self.assert_published(result, source, output)
+        self.assertGreaterEqual(metrics["streams"], 6, metrics)
 
     def test_tls_push_scattered_delta_preserves_read_only_basis(self):
         source = self.root / "new"
