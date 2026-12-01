@@ -1,13 +1,28 @@
-# Shard Rush
+# Shard Rush: fast, verified file transfer for Linux
 
-**Shard Rush 0.3.0 transfers files on Linux using the SRP/2 wire protocol.**
-It supports encrypted push and pull, verified resume, and public HTTP(S)
-range downloads. SRP/2 can reconstruct a new file from a previous version at
-the receiver, even when an insertion shifts later offsets. It also recognizes
-repeated blocks and sparse regions during a first copy.
+**Shard Rush moves large files between Linux machines faster than rsync and
+scp over long-distance links, using parallel encrypted streams, verified
+resume, and delta transfers that resend only what changed.** On a real
+US-to-Germany internet link, Shard Rush 0.3.0 pulled a 256 MiB file
+[4.8× faster than rsync](BENCHMARK.md) with 8 streams and pushed small revisions faster than
+rsync too. Every shard is checked with SHA-256 before the file is published.
 
-[SRP/2 benchmarks with raw results](docs/SRP2-BENCHMARKS.md) ·
+Use it to copy model weights, disk images, backups and other large files
+between servers, cloud GPU hosts and workstations you control. Both ends run
+the same `shardrush` executable; public HTTP(S) downloads need only the client.
+
+- **Parallel streams** over TLS 1.3 with certificate pinning and token
+  authentication, with stream counts that adapt to the path.
+- **Delta transfers:** rebuild a new version from the old file already on the
+  receiver, even after insertions shift the data.
+- **Verified resume:** rerun the same command after an interruption.
+- **Sparse files** and Zstandard compression.
+- **Fast HTTP(S) downloads** with safe range sharding.
+- **One round trip** to open a session; optional experimental QUIC transport.
+
+[Download 0.3.0](https://github.com/WebWalker3D/Shard-Rush/releases/latest) ·
 [Real-network benchmarks](BENCHMARK.md) ·
+[SRP/2 benchmarks with raw results](docs/SRP2-BENCHMARKS.md) ·
 [Protocol and interoperability](docs/SRP2.md) · [Wire format](docs/SRP2-WIRE.md)
 
 Copyright (c) 2026 Blaine Bouvier · **CPAL-1.0** ·
@@ -37,6 +52,21 @@ and rerunning a command revalidates saved partials.
 The default automatically negotiates SRP/2 with a current peer and SRP/1 with
 an older peer. Use `--protocol 2` to require SRP/2 or `--protocol 1` to select
 the published legacy protocol. Public HTTP(S) servers use the HTTP downloader.
+
+## Install a release
+
+The release archive holds one x86-64 executable with OpenSSL, libcurl and
+Zstandard built in. It runs on Linux with glibc 2.39 or newer (for example
+Ubuntu 24.04, Debian 13, Fedora 40 and later).
+
+```bash
+curl -fsSLO https://github.com/WebWalker3D/Shard-Rush/releases/download/v0.3.0/shardrush-0.3.0-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/WebWalker3D/Shard-Rush/releases/download/v0.3.0/SHA256SUMS
+sha256sum -c SHA256SUMS
+tar xzf shardrush-0.3.0-linux-x86_64.tar.gz
+install -Dm755 shardrush-0.3.0-linux-x86_64/shardrush "$HOME/.local/bin/shardrush"
+shardrush version
+```
 
 ## Build on Linux
 
