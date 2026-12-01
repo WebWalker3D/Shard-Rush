@@ -2,6 +2,7 @@
 #pragma once
 #include "app.hpp"
 #include <array>
+#include <functional>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -80,20 +81,42 @@ struct Header {uint8_t type=0; uint16_t flags=0; uint64_t id=0,offset=0,length=0
 struct Frame {Header header; Bytes payload;};
 struct TransportOptions {
   bool plain=false, advertise_v2=true;
+  // Offer (client) or accept (server) the one-round-trip handshake over TLS ALPN.
+  bool fast=true;
+  // tcp (default): never QUIC. auto: QUIC first, TCP if it is not connected
+  // within 250 ms. quic: required. OpenSSL 3.5's QUIC carries far less per
+  // round trip than TCP on long paths, so QUIC is opt-in.
+  std::string transport="tcp";
   std::string token, cert, key, pin, ca, congestion;
   int timeout=60;
 };
 TransportOptions transport_options(const Options& options, bool server);
 class Channel {
   Fd fd_; SSL_CTX* ctx_=nullptr; SSL* ssl_=nullptr;
+  // QUIC: the connection object; ssl_ is the stream used for I/O (or the same
+  // object when the client uses the connection's default stream).
+  SSL* quic_conn_=nullptr;
+  // Server QUIC: a local socket bridged to a QUIC stream by the bridge thread.
+  bool bridged_=false;
+  Digest bridged_exporter_{};
   int timeout_=60;
   uint8_t version_=1;
-  bool peer_v2_=false;
+  bool peer_v2_=false, peer_tiles_=false, fast_=false, proof_pending_=false;
+  Digest expected_proof_{};
+  void check_server_proof();
   double absolute_deadline_=0;
   double io_deadline() const;
   void wait_io(short events,double deadline);
 public:
   explicit Channel(int fd);
+  // Takes ownership of a connected QUIC connection and its stream, and one
+  // reference to ctx. The UDP socket is owned only when fd >= 0.
+  Channel(int fd,SSL_CTX* ctx,SSL* connection,SSL* stream);
+  // A worker's end of a QUIC stream bridged through a local socket pair.
+  static std::unique_ptr<Channel> bridged(int fd,const Digest& exporter);
+  bool quic() const {return quic_conn_!=nullptr||bridged_;}
+  // The TCP socket, or -1 for QUIC (whose UDP socket may be shared).
+  int tcp_fd() const {return quic()?-1:fd_.get();}
   ~Channel();
   Channel(const Channel&)=delete; Channel& operator=(const Channel&)=delete;
   int fd() const {return fd_.get();}
@@ -101,6 +124,14 @@ public:
   void use_v2() {version_=2;}
   void set_peer_v2(bool value) {peer_v2_=value;}
   bool peer_v2() const {return peer_v2_;}
+  void set_peer_tiles(bool value) {peer_tiles_=value;}
+  // The server supports SRP/2 content-anchored basis tiles (Shard Rush 0.3.0+).
+  bool peer_tiles() const {return peer_tiles_;}
+  // Both peers selected the one-round-trip handshake: the token proof is bound
+  // to this TLS session and the client sends its first frame without waiting.
+  bool fast() const {return fast_;}
+  Digest exporter() const;
+  void expect_server_proof(const Digest& proof) {expected_proof_=proof;proof_pending_=true;}
   void set_timeout(int seconds) {timeout_=seconds;}
   void set_deadline(double deadline) {absolute_deadline_=deadline;}
   void setup_tls(const TransportOptions& options,bool server,const std::string& host="");
@@ -114,6 +145,26 @@ public:
   void shutdown();
 };
 int listen_tcp(const std::string& host,uint16_t port);
+// Whether this build has QUIC (OpenSSL 3.5 or newer).
+bool quic_available();
+// QUIC server on a UDP port. OpenSSL's QUIC server handles concurrent
+// connections well only from one thread, so one bridge thread owns every QUIC
+// object and relays each stream through a local socket pair. Each new stream
+// is handed to `accepted` as an unauthenticated channel.
+class QuicServer {
+public:
+  struct State;
+private:
+  std::unique_ptr<State> state_;
+public:
+  QuicServer(const std::string& host,uint16_t port,const TransportOptions& options,
+             std::function<void(std::unique_ptr<Channel>)> accepted);
+  ~QuicServer();
+};
+// Server side: authenticate a channel from QuicServer.
+void authenticate_accepted(Channel& channel,const TransportOptions& options);
+// Waits for QUIC connections that are closing in the background to flush.
+void drain_closing_channels();
 std::unique_ptr<Channel> connect_channel(const std::string& host,uint16_t port,const TransportOptions& options);
 std::unique_ptr<Channel> accept_channel(int socket,const TransportOptions& options);
 void send_error(Channel& channel,const std::string& message);

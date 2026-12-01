@@ -12,6 +12,7 @@ import threading
 import unittest
 
 from peer_support import (
+    LongPathRelay,
     DEFAULT_BINARY, HOST, FaultRelay, Server, SharedRateRelay, ThrottledRelay, create_credentials, digest_file,
     run_cli, write_fixture,
 )
@@ -117,6 +118,21 @@ class Srp2Tests(unittest.TestCase):
                 metrics = self.assert_published(result, source, self.remote / leaf)
                 if size >= BLOCK:
                     self.assertEqual(metrics["literal_bytes"], size, metrics)
+
+    def test_auto_streams_scale_on_long_path(self):
+        # Each lane is capped independently and delayed, as flows on a long
+        # path are, so added lanes add capacity. Automatic mode must find that.
+        source = self.root / "served"
+        write_fixture(source, 96 * MIB, seed=96)
+        (self.remote / "served").write_bytes(source.read_bytes())
+        server = self.server()
+        output = self.root / "pulled"
+        with LongPathRelay(server.port, 3 * MIB, 0.06) as relay:
+            options = self.options(relay.port, streams="auto", window=8)
+            result = run_cli(self.binary, ["receive", HOST, "served", "--output", str(output),
+                                           "--max-streams", "8", *options], timeout=120)
+        metrics = self.assert_published(result, source, output)
+        self.assertGreaterEqual(metrics["streams"], 6, metrics)
 
     def test_tls_push_scattered_delta_preserves_read_only_basis(self):
         source = self.root / "new"
@@ -238,6 +254,95 @@ class Srp2Tests(unittest.TestCase):
         result = self.send(source, self.server(basis=basis), streams=1, chunk="4MiB")
         metrics = self.assert_published(result, source, self.remote / "received")
         self.assertGreater(metrics["basis_bytes"], 5*MIB, metrics)
+
+    def test_insertion_matches_across_shard_edges_push_and_pull(self):
+        # A small insertion shifts every later shard edge relative to the
+        # basis. Tiles that cross shard edges must still match.
+        basis = self.root / "previous"
+        write_fixture(basis, 24*MIB + 579, seed=24)
+        data = basis.read_bytes()
+        source = self.remote / "new"
+        source.write_bytes(data[:MIB] + random.Random(5).randbytes(137) + data[MIB:])
+        expected = source.stat().st_size
+        with self.subTest(direction="push"):
+            pushed = self.root / "new-local"
+            pushed.write_bytes(source.read_bytes())
+            result = self.send(pushed, self.server(basis=basis), "pushed", streams=2, chunk="1MiB")
+            metrics = self.assert_published(result, pushed, self.remote / "pushed")
+            self.assertLess(metrics["literal_bytes"], 256*1024, metrics)
+            self.assertGreater(metrics["basis_bytes"], expected - 256*1024, metrics)
+        with self.subTest(direction="pull"):
+            output = self.root / "pulled"
+            result = run_cli(self.binary, ["receive", HOST, "new", "--output", str(output),
+                                           "--basis", str(basis), *self.options(self.server().port, chunk="1MiB")])
+            metrics = self.assert_published(result, source, output)
+            self.assertLess(metrics["literal_bytes"], 256*1024, metrics)
+
+    def test_scattered_small_edits_resend_little(self):
+        basis = self.root / "previous"
+        write_fixture(basis, 16*MIB, seed=16)
+        data = bytearray(basis.read_bytes())
+        edits = random.Random(16)
+        for index in range(16):
+            offset = index * MIB + 300*1024
+            data[offset:offset + 4096] = edits.randbytes(4096)
+        source = self.root / "edited"
+        source.write_bytes(bytes(data))
+        result = self.send(source, self.server(basis=basis), streams=2, chunk="4MiB")
+        metrics = self.assert_published(result, source, self.remote / "received")
+        # 64 KiB actually changed; 16 KiB-average tiles keep each edit's resend small.
+        self.assertLess(metrics["literal_bytes"], 800*1024, metrics)
+
+    def quic_build(self):
+        version = run_cli(self.binary, ["version"]).stdout
+        if "peer QUIC yes" not in version:
+            self.skipTest("this build has no QUIC (OpenSSL older than 3.5)")
+
+    def test_quic_push_pull_and_revision(self):
+        self.quic_build()
+        source = self.root / "source"
+        write_fixture(source, 20*MIB + 333, seed=41)
+        server = Server(self.binary, self.remote, self.token, self.cert, self.key, timeout=10,
+                        extra=["--transport", "auto"])
+        self.addCleanup(server.close)
+        result = run_cli(self.binary, ["send", str(source), HOST, "--name", "forced-quic",
+                                       "--transport", "quic", *self.options(server.port, streams="auto")])
+        metrics = self.assert_published(result, source, self.remote / "forced-quic")
+        self.assertEqual(metrics["transport"], "quic", metrics)
+        output = self.root / "pulled"
+        result = run_cli(self.binary, ["receive", HOST, "forced-quic", "--output", str(output),
+                                       "--transport", "quic", *self.options(server.port, streams="auto")])
+        metrics = self.assert_published(result, source, output)
+        self.assertEqual(metrics["transport"], "quic", metrics)
+        # Anchored basis tiles over QUIC.
+        data = source.read_bytes()
+        revised = self.root / "revised"
+        revised.write_bytes(data[:MIB] + b"inserted" + data[MIB:])
+        result = run_cli(self.binary, ["receive", HOST, "forced-quic", "--output", str(self.root / "rebuilt"),
+                                       "--basis", str(revised), "--transport", "quic",
+                                       *self.options(server.port, chunk="1MiB")])
+        metrics = self.assert_published(result, source, self.root / "rebuilt")
+        self.assertEqual(metrics["transport"], "quic", metrics)
+        self.assertLess(metrics["literal_bytes"], 256*1024, metrics)
+
+    def test_transport_selection_and_fallback(self):
+        source = self.root / "source"
+        write_fixture(source, 6*MIB, seed=42)
+        server = self.server()
+        result = run_cli(self.binary, ["send", str(source), HOST, "--name", "forced-tcp",
+                                       "--transport", "tcp", *self.options(server.port)])
+        metrics = self.assert_published(result, source, self.remote / "forced-tcp")
+        self.assertEqual(metrics["transport"], "tcp", metrics)
+        tcp_only = Server(self.binary, self.remote, self.token, self.cert, self.key, timeout=10)
+        self.addCleanup(tcp_only.close)
+        result = run_cli(self.binary, ["send", str(source), HOST, "--name", "fell-back",
+                                       "--transport", "auto", *self.options(tcp_only.port)])
+        metrics = self.assert_published(result, source, self.remote / "fell-back")
+        self.assertEqual(metrics["transport"], "tcp", metrics)
+        result = run_cli(self.binary, ["send", str(source), HOST, "--name", "required",
+                                       "--transport", "quic", *self.options(tcp_only.port)])
+        self.assertNotEqual(result.returncode, 0, result.diagnostic())
+        self.assertFalse((self.remote / "required").exists())
 
     def test_missing_pull_basis_fails_without_publication(self):
         (self.remote / "source").write_bytes(b"hello")

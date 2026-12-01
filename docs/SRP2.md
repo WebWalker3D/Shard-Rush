@@ -15,20 +15,74 @@ with the eight bytes `53 52 50 32 00 43 41 50` and follows them with 24
 cryptographically random bytes. Both HMAC proofs cover the entire challenge.
 The client reads the capability after checking the server proof. A released
 0.1.0 client can use that challenge normally. A server limited to version 1
-uses the original random challenge.
+uses the original random challenge. Shard Rush 0.3.0 servers also write
+`54 49 4C 45 53 00 00 01` (`TILES`, two zero bytes, 1) in challenge bytes 8
+through 15 to advertise anchored basis tiles. The remaining 16 bytes stay
+random. A 0.2.0 client compares only the first eight bytes.
 
 The default client chooses the highest shared version. Explicit version 2
 requires the advertised capability. Explicit version 1 selects the legacy
 wire protocol. A client that requests a local basis also requires version 2.
 A server can limit accepted sessions with the same `--protocol` option.
 
+### One-round-trip handshake (Shard Rush 0.3.0)
+
+A 0.3.0 client offers the TLS ALPN protocol `shardrush/3`. A 0.3.0 server
+selects it; a released server ignores it, and both peers then use the
+challenge exchange above. With `shardrush/3` selected:
+
+- Each side computes 32 bytes from the TLS exporter with label
+  `EXPORTER-shardrush-token-binding` and no context. The client proof is the
+  token HMAC-SHA256 of `SRP fast client authentication v1` followed by that
+  value; the server proof uses `SRP fast server authentication v1`. The
+  exporter is unique to the TLS session, so it replaces the server challenge.
+- The client sends FAST_PROOF (type 30, 32-byte payload, SRP1 envelope) and its
+  first frame (OPEN2 or LANE2) without waiting. The server checks the proof,
+  answers FAST_PROOF_OK (type 31, its proof), and then reads the first frame.
+  The client verifies FAST_PROOF_OK before it reads any reply.
+- OPEN2 bit 3 marks a one-round-trip open, allowed only on such a connection.
+  After the flags byte the client appends the session id (16 bytes), the lane
+  secret (32 bytes), and a u8 that is 1 when a pulling client holds a saved
+  journal. The server uses that session, echoes it in OFFER2, and rejects an id
+  already in use. A pull whose byte is 0 skips PULL_STATE2, so OFFER2 and READY
+  travel together.
+- Because the client named the session, its lanes may send LANE2 as soon as
+  their own TLS handshake completes. The server holds such a lane for up to 10
+  seconds until the session is registered, which happens after any resume
+  negotiation and before READY. The reference client announces early only the
+  lanes it starts immediately, since the server hands work to every lane.
+
+Plain (`--plain`) connections keep the challenge exchange.
+
+### QUIC transport (optional)
+
+`--transport auto` or `--transport quic` carries the same frames over QUIC
+(RFC 9000) on the UDP port with the same number. It needs OpenSSL 3.5 or newer
+on both peers; `shardrush version` prints `peer QUIC yes` when built with it.
+A server listens for QUIC only with `--transport auto` or `quic`. Each lane and
+the control channel is its own QUIC connection with one bidirectional stream,
+so every lane keeps its own congestion control, as TCP lanes do. QUIC requires
+ALPN `shardrush/3` and therefore always uses the one-round-trip handshake.
+With `auto` the client starts QUIC and, if it is not connected within 250 ms,
+races TCP and keeps whichever connects first; each lane decides separately.
+
+The default is TCP. OpenSSL 3.5's QUIC moved a single 16 MiB stream at
+0.6 MiB/s over a real 119 ms path where TCP moved 3 to 4 MiB/s, and its
+handshake took about three round trips. On a simulated 120 ms path a 64 MiB
+upload took 29.7 s over QUIC and 6.4 s over TCP. QUIC suits short paths or
+networks where only UDP passes.
+
+The reference server keeps every QUIC object on one thread, which relays each
+stream to a worker through a local socket pair. OpenSSL 3.5 stalled for seconds
+when several threads used connections of one listener concurrently.
+
 Unless specified below all fields follow SRP/1 integer, string and header
 encoding. The following messages have zero flags, id and offset.
 
 | Message | Envelope | Payload and effect |
 |---|---|---|
-| OPEN2 (26) | SRP1 | SRP/1 OPEN fields, followed by a u8 bit mask. Bit 0 means the pulling client has a local basis. Bit 1 means the client requested a single fixed lane. |
-| OFFER2 (27) | SRP2 | SRP/1 OFFER fields, followed by a u8 bit mask. Bit 0 enables basis advertisements. Bit 1 requests upload resume negotiation. Bit 2 selects data on the control connection. |
+| OPEN2 (26) | SRP1 | SRP/1 OPEN fields, followed by a u8 bit mask. Bit 0 means the pulling client has a local basis. Bit 1 means the client requested a single fixed lane. Bit 2 offers anchored basis tiles; a client sets it only after the server advertised them. |
+| OFFER2 (27) | SRP2 | SRP/1 OFFER fields, followed by a u8 bit mask. Bit 0 enables basis advertisements. Bit 1 requests upload resume negotiation. Bit 2 selects data on the control connection. Bit 3 selects anchored tiles (TILES frames and BASIS_RANGE). The server sets it only when the client offered bit 2 and a basis is in use. |
 | PULL_STATE2 (29) | SRP2 | One byte, 0 for fresh work or 1 if the pulling receiver has saved ranges to validate. |
 | LANE2 (28) | SRP1 | Same session id, secret and lane index as LANE. The server checks that the session uses version 2 and allows separate lanes. LANE_OK and following frames use SRP2. |
 
@@ -55,12 +109,24 @@ lanes.
 
 The receiver allocates disjoint shards from the shared queue and sends numbered
 BATCH grants (type 17). Sequence numbers on each lane begin at 1 and increase
-by one. A fresh lane can queue up to two nonempty grants, allowing the sender
-to continue after a batch without waiting for its round-trip acknowledgement.
-A basis-enabled lane uses one outstanding grant, since the receiver also sends
-that batch's content signatures. Scheduling divides the remaining work among
-the negotiated starting lanes and respects the configured window. The adaptive
-client can add lanes and ask a surplus lane to drain. A retiring lane finishes
+by one. The reference receiver queues up to three nonempty grants on a fresh
+lane, so the sender continues after a batch without waiting for its round-trip
+acknowledgement. With 0.2.0 basis advertisements a lane uses one outstanding
+grant, since the receiver sends that batch's signatures after the grant. With
+anchored tiles the TILES frame follows each grant immediately, so a lane
+queues up to eight grants while its unacknowledged TILES frames total under
+48 KiB. That bound keeps both peers from blocking on writes at the same time.
+Senders process grants in order and impose no queue limit of their own.
+Scheduling divides the remaining work among the maximum number of lanes and
+respects the configured window, so lanes added later still find work.
+
+The adaptive client opens up to four lanes' TCP, TLS and token handshakes in
+parallel with the control connection, and closes any it does not use. It
+starts with two lanes, or four when anchored tiles are negotiated, and doubles
+them while each step adds at least 10% throughput. It judges fresh transfers by
+kernel TCP byte counters and basis transfers by verified file progress. Each
+step settles for at least 0.5 s or four round trips and is measured over at
+least 2 s or four round trips. Surplus lanes drain when a step does not help. A retiring lane finishes
 its outstanding grants before closing.
 
 For each grant, the sender and receiver use [BASIS and RECIPE frames](SRP2-WIRE.md).
@@ -98,8 +164,10 @@ uses explicit zero writes. Filesystem-reported source holes can skip reads.
 A dense file can encounter an out-of-space error during reconstruction.
 Journal rehashing and publication retain the same integrity guarantees.
 
-Basis matches are limited to the current grant. A file-wide rearrangement can
-therefore need substantial literal traffic. A dense first copy of unrelated
+Basis matches are limited to the current grant, or with anchored tiles to
+tiles advertised so far in the transfer, which include 1 MiB on each side of
+every granted shard. A file-wide rearrangement can therefore need substantial
+literal traffic. A dense first copy of unrelated
 pseudorandom or encrypted bytes will send roughly the file size. Public HTTP(S)
 downloads use the existing [HTTP adapter](HTTP.md). The new peer protocol
 requires a Shard Rush endpoint on both sides.

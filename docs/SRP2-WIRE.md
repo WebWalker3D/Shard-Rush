@@ -3,8 +3,10 @@
 The receiver grants a bounded ordered list of shards to a lane. Each shard has
 an id, a target offset, and an exact logical length. The existing authenticated
 session supplies those values to both endpoints. All integers below are
-unsigned and big-endian. The SRP/2 frame envelope is 32 bytes. This data path
-uses two frame types.
+unsigned and big-endian. The SRP/2 frame envelope is 32 bytes. A basis session
+uses either per-shard basis advertisements (type 42, the 0.2.0 format) or,
+when both peers negotiate it, content-anchored tile windows (type 44). Every
+session uses reconstruction recipes (type 43).
 
 ## Basis advertisements (type 42)
 
@@ -41,6 +43,40 @@ the operation to fail. The reference implementation requires a stable basis.
 It reads only the granted windows from that file, so shifts beyond the batch
 or a missed boundary can lead to more literal bytes.
 
+## Anchored tile windows (type 44)
+
+Peers use this frame instead of type 42 only after negotiating anchored tiles
+(see [SRP/2](SRP2.md)). The receiver sends exactly one frame per nonempty
+grant, immediately after that grant's BATCH frame, so the sender reads it
+before the grant's first recipe without waiting a round trip. Its header
+carries the first granted shard's id and offset, with flags zero. The payload
+is a u32 window count, then for each window a u64 basis offset of its first
+tile, a u32 tile count, and that many 14-byte records. A record holds the tile
+length minus one as a u16, followed by the first 12 bytes of the tile's
+SHA-256. Tiles in a window are contiguous from the window offset. Window
+offsets never decrease. A frame may contain no windows.
+
+Advertisements accumulate for the whole transfer. A BASIS_RANGE operation may
+read any range inside a tile that the receiver advertised on any lane before
+that recipe arrived. The sender may use tiles received on any of its lanes.
+
+The reference receiver advertises, for each granted shard, every tile that
+starts between 65536 bytes before the shard and the shard's end, unless it
+already sent that tile on the same lane. It also advertises tiles starting
+within 1 MiB on each side of the shard that it has not sent on any lane. Each
+basis region is hashed once per transfer. Tile boundaries come from the Gear hash described above with different
+bounds: skip the first 8192 bytes of each tile, cut when `(h & 0x1fff) == 0`,
+or at 65536 bytes, or at end of file. Scanning starts 131072 bytes before the
+span (or at offset zero), so both peers cut at the same content positions
+regardless of where a shard or span begins. The sender cuts its source the
+same way, starting 131072 bytes before each shard. A tile may cross a shard
+edge; the sender then references only the part inside the shard.
+
+The frame is bounded by 4 plus, for each granted shard, 26 bytes times
+`(length + 2 MiB + 131072) / 8192 + 2`. Truncated digests only nominate
+candidates. A false match yields a shard whose SHA-256 fails, which stops the
+transfer without publication.
+
 ## Reconstruction recipes (type 43)
 
 The sender emits exactly one frame per granted shard, in grant order. Header
@@ -61,12 +97,14 @@ advances the write position by its logical length.
 | 1 ZSTD | Argument = encoded length, extra zero | Decode one Zstandard frame. It must declare the exact logical size and fit the bounded decoder window. The encoded length must be positive and smaller than the logical length. Compression must be negotiated. |
 | 2 ZERO | Both zero | Generate exactly length zero bytes. A whole-zero shard may become a filesystem hole. |
 | 3 COPY | Argument = grant ordinal, extra = displacement in that shard | Copy length bytes from an already reconstructed region. A same-shard reference must end at or before the current position. An earlier-shard reference must stay inside that earlier grant. |
-| 4 BASIS | Argument = advertised record ordinal, extra zero | Read the named tile from the explicitly selected local basis. Its advertised length must equal the logical operation length. |
+| 4 BASIS | Argument = advertised record ordinal, extra zero | Read the named tile from the explicitly selected local basis. Its advertised length must equal the logical operation length. Not valid with anchored tiles. |
+| 5 BASIS_RANGE | Argument = high 32 bits, extra = low 32 bits of a basis offset | Read length bytes from that basis offset. The whole range must lie inside one window the receiver advertised for this grant. Valid only with anchored tiles. Adjacent ranges that continue in the basis are merged into one operation. |
 
 Every descriptor has positive length. A recipe must cover its grant exactly
 and its computed encoded size must match the header length exactly. The
-maximum operation count is ceil(shard_length / 16384). At a 4 MiB shard the
-maximum is 256 descriptors. An implementation must reject an unknown opcode,
+maximum operation count is ceil(shard_length / 16384), or
+ceil(shard_length / 8192) + 3 with anchored tiles. At a 4 MiB shard the
+maximum is 256 or 515 descriptors. An implementation must reject an unknown opcode,
 a forward or overlapping COPY, an unadvertised basis reference, a compressed
 literal in a compression-disabled session, and a malformed or trailing
 Zstandard frame. Frame length, operation count, all descriptor bounds, and
@@ -85,13 +123,21 @@ falls back to ordinary reads. The receiver writes explicit zero bytes when its
 filesystem cannot punch a hole. Whole-zero SHA-256 is cached by length in a
 single entry per worker thread.
 
+With anchored tiles, every tile overlapping a shard yields at most one
+operation, and parts of tiles that cross a shard edge are matched through
+BASIS_RANGE. With 0.2.0 advertisements, every shard restarts the partition, so
+the first and last tile of each shard rarely match after an insertion.
+
 A batch-local index also finds previously transmitted tiles when a basis is
 enabled. Basis matching takes precedence over previous-output COPY, and zero
 generation takes precedence over both. Consecutive literal operations merge
 before optional Zstandard compression. High-entropy, fresh files therefore
 take one RAW operation per shard in the common case. Neither peer builds a
 whole-file tile index. With a maximum 32 grants per batch and 4 MiB shards,
-each side tracks at most 8192 basis records or encountered tiles per lane.
+each side tracks at most 8192 basis records or encountered tiles per lane in
+the 0.2.0 format. With anchored tiles the receiver releases cached tiles more
+than 1 MiB plus 128 KiB behind the lowest offset still to be granted, and the
+sender forgets tiles far behind its current grant once it holds over a million.
 
 The JSON logical counters count original file bytes. Literal bytes include
 RAW and ZSTD before compression. Other categories report ZERO, COPY or BASIS

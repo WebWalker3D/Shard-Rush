@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CPAL-1.0
 // Copyright (c) 2026 Blaine Bouvier. See LICENSE and NOTICE.
 #include "app.hpp"
+#include "transport.hpp"
 #include <csignal>
 #include <exception>
 #include <iostream>
@@ -36,6 +37,9 @@ Performance:
   --window 8                 Peer shards per pipeline batch
   --compression auto|off|on  Peer Zstandard selection
   --congestion NAME          Peer per-socket Linux TCP algorithm
+  --transport tcp|auto|quic  Peer transport (default tcp). auto tries QUIC and
+                             falls back to TCP; quic requires it. A server
+                             listens for QUIC only with auto or quic.
   --timeout SECONDS          Operation timeout (default 60)
   --json                     Final machine-readable result on stdout
   --quiet                    Suppress progress
@@ -52,7 +56,7 @@ int main(int argc,char** argv){
   std::string command=argv[1];sr::Args args;for(int i=2;i<argc;++i)args.emplace_back(argv[i]);
   if(command=="--help"||command=="help"||command=="-h"){help();return 0;}
   for(const auto& a:args)if(a=="--help"||a=="-h"){help();return 0;}
-  if(command=="version"||command=="--version"){auto* curl=curl_version_info(CURLVERSION_NOW);std::cout<<"Shard Rush 0.2.0 (SRP/2, SRP/1 compatible)\nCopyright (c) 2026 Blaine Bouvier | CPAL-1.0\nhttps://github.com/WebWalker3D/Shard-Rush\n"<<OpenSSL_version(OPENSSL_VERSION)<<"\nlibcurl "<<curl->version<<" (HTTP/2 "<<((curl->features&CURL_VERSION_HTTP2)?"yes":"no")<<", HTTP/3 "<<((curl->features&CURL_VERSION_HTTP3)?"yes":"no")<<")\nzstd "<<ZSTD_versionString()<<'\n';return 0;}
+  if(command=="version"||command=="--version"){auto* curl=curl_version_info(CURLVERSION_NOW);std::cout<<"Shard Rush 0.2.0 (SRP/2, SRP/1 compatible)\nCopyright (c) 2026 Blaine Bouvier | CPAL-1.0\nhttps://github.com/WebWalker3D/Shard-Rush\n"<<OpenSSL_version(OPENSSL_VERSION)<<" (peer QUIC "<<(sr::quic_available()?"yes":"no")<<")\nlibcurl "<<curl->version<<" (HTTP/2 "<<((curl->features&CURL_VERSION_HTTP2)?"yes":"no")<<", HTTP/3 "<<((curl->features&CURL_VERSION_HTTP3)?"yes":"no")<<")\nzstd "<<ZSTD_versionString()<<'\n';return 0;}
   try{
     if(command=="keygen")return sr::keygen_main(args);
     if(command=="serve"||command=="send"||command=="receive")return sr::peer_main(command,args);

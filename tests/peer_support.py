@@ -129,7 +129,7 @@ class Server:
         self, binary: Path, directory: Path, token_file: Path,
         certificate: Path | None = None, key: Path | None = None,
         timeout: int = 5, once: bool = False, max_streams: int = 8, window: int = 8,
-        basis: Path | None = None,
+        basis: Path | None = None, extra: list[str] | None = None,
     ):
         self.port = unused_port()
         self.log = tempfile.TemporaryFile(mode="w+b")
@@ -141,6 +141,7 @@ class Server:
         ]
         if basis is not None:
             arguments.extend(["--basis", str(basis)])
+        arguments.extend(extra or [])
         if once:
             arguments.append("--once")
         if certificate is None:
@@ -356,3 +357,180 @@ class SharedRateRelay(ThrottledRelay):
                 destination.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
+
+
+class LongPathRelay(ThrottledRelay):
+    """Synthetic long path: a per-connection rate cap plus fixed one-way delay.
+
+    Each TCP lane is limited independently, as a flow on a high-latency path is
+    limited by its own congestion window, so added lanes add capacity. Buffering
+    per direction is bounded so senders still see backpressure. This is a
+    controller test fixture, not a model of real congestion or packet loss.
+    """
+
+    def __init__(self, upstream_port: int, bytes_per_second: int, delay: float, buffer: int = 512 * 1024):
+        self.delay = delay
+        self.buffer = buffer
+        super().__init__(upstream_port, bytes_per_second)
+
+    def _pipe(self, source: socket.socket, destination: socket.socket) -> None:
+        import collections
+        queue: collections.deque[tuple[float, bytes]] = collections.deque()
+        queued = 0
+        condition = threading.Condition()
+        finished = threading.Event()
+
+        def writer() -> None:
+            nonlocal queued
+            next_send = time.monotonic()
+            try:
+                while True:
+                    with condition:
+                        while not queue and not finished.is_set() and not self.stopped.is_set():
+                            condition.wait(0.1)
+                        if not queue:
+                            return
+                        due, data = queue[0]
+                    wait = max(due, next_send) - time.monotonic()
+                    if wait > 0 and self.stopped.wait(wait):
+                        return
+                    destination.sendall(data)
+                    next_send = max(next_send, time.monotonic()) + len(data) / self.bytes_per_second
+                    with condition:
+                        queue.popleft()
+                        queued -= len(data)
+                        condition.notify_all()
+            except OSError:
+                pass
+            finally:
+                try:
+                    destination.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        try:
+            while not self.stopped.is_set():
+                data = source.recv(32 * 1024)
+                if not data:
+                    break
+                with condition:
+                    while queued >= self.buffer and not self.stopped.is_set():
+                        condition.wait(0.1)
+                    queue.append((time.monotonic() + self.delay, data))
+                    queued += len(data)
+                    condition.notify_all()
+        except OSError:
+            pass
+        finally:
+            finished.set()
+            with condition:
+                condition.notify_all()
+            thread.join(timeout=30)
+
+
+class UdpLongPathRelay:
+    """UDP counterpart of LongPathRelay for QUIC: per-flow rate cap, fixed
+    one-way delay and a bounded queue that drops when full, like a router.
+
+    Each client address (one QUIC connection) gets its own upstream socket and
+    budget. Pass `port` to listen on the same number as a TCP relay so one
+    client address reaches both transports.
+    """
+
+    def __init__(self, upstream_port: int, bytes_per_second: int, delay: float,
+                 port: int, buffer: int = 512 * 1024):
+        import heapq
+        self.heapq = heapq
+        self.upstream = (HOST, upstream_port)
+        self.rate, self.delay, self.buffer = bytes_per_second, delay, buffer
+        self.stopped = threading.Event()
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.listener.bind((HOST, port))
+        self.listener.settimeout(0.05)
+        self.port = port
+        self.flows: dict[Any, dict[str, Any]] = {}
+        self.queue: list[tuple[float, int, Any, bytes, Any]] = []
+        self.sequence = 0
+        self.lock = threading.Condition()
+        self.threads = [threading.Thread(target=self._from_clients, daemon=True),
+                        threading.Thread(target=self._scheduler, daemon=True)]
+        for thread in self.threads:
+            thread.start()
+
+    def _schedule(self, flow: dict[str, Any], direction: str, data: bytes, target: Any) -> None:
+        with self.lock:
+            if flow[direction + "_queued"] + len(data) > self.buffer:
+                return  # Queue full: drop, as a router would.
+            now = time.monotonic()
+            start = max(now + self.delay, flow[direction + "_next"])
+            flow[direction + "_next"] = start + len(data) / self.rate
+            flow[direction + "_queued"] += len(data)
+            self.sequence += 1
+            self.heapq.heappush(self.queue, (start, self.sequence, (flow, direction), data, target))
+            self.lock.notify()
+
+    def _from_clients(self) -> None:
+        while not self.stopped.is_set():
+            try:
+                data, address = self.listener.recvfrom(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            flow = self.flows.get(address)
+            if flow is None:
+                upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                upstream.connect(self.upstream)
+                upstream.settimeout(0.05)
+                flow = {"socket": upstream, "up_next": 0.0, "up_queued": 0, "down_next": 0.0, "down_queued": 0}
+                self.flows[address] = flow
+                threading.Thread(target=self._from_server, args=(flow, address), daemon=True).start()
+            self._schedule(flow, "up", data, None)
+
+    def _from_server(self, flow: dict[str, Any], address: Any) -> None:
+        while not self.stopped.is_set():
+            try:
+                data = flow["socket"].recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self._schedule(flow, "down", data, address)
+
+    def _scheduler(self) -> None:
+        while not self.stopped.is_set():
+            with self.lock:
+                while not self.queue and not self.stopped.is_set():
+                    self.lock.wait(0.05)
+                if self.stopped.is_set():
+                    return
+                due = self.queue[0][0]
+                wait = due - time.monotonic()
+                if wait > 0:
+                    self.lock.wait(min(wait, 0.05))
+                    continue
+                _, _, (flow, direction), data, target = self.heapq.heappop(self.queue)
+                flow[direction + "_queued"] -= len(data)
+            try:
+                if direction == "up":
+                    flow["socket"].send(data)
+                else:
+                    self.listener.sendto(data, target)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self.stopped.set()
+        with self.lock:
+            self.lock.notify_all()
+        self.listener.close()
+        for flow in list(self.flows.values()):
+            flow["socket"].close()
+
+    def __enter__(self) -> "UdpLongPathRelay":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()

@@ -13,6 +13,8 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <set>
 #include <sys/file.h>
@@ -218,15 +220,19 @@ struct Transfer {
   std::unique_ptr<Source> source;
   std::unique_ptr<Target> target;
   std::unique_ptr<Source> basis;
-  bool use_basis=false, inline_lane=false;
+  bool use_basis=false, inline_lane=false, anchored=false;
+  const char* transport="tcp";  // of the control connection
+  std::shared_ptr<v2::Anchors> anchors=v2::make_anchors();
   std::atomic<uint64_t> literal_bytes{0},basis_bytes{0},repeat_bytes{0},zero_bytes{0};
   std::vector<Digest> hashes;
   std::vector<uint8_t> state; // missing, verified, assigned
   std::mutex mutex;
   std::condition_variable changed;
   std::string failure;
-  std::set<int> lane_fds;
+  std::set<Channel*> lane_channels;
   std::set<uint32_t> lane_ids;
+  uint64_t retired_progress=0;
+  bool quic_lanes=false;
   uint64_t cursor=0;
   std::atomic<uint64_t> verified{0},verified_count{0},wire{0},resumed{0};
   std::atomic<uint32_t> lanes{0},live{0};
@@ -241,22 +247,51 @@ struct Transfer {
   void fail(const std::string& why) {
     std::lock_guard<std::mutex> l(mutex);
     if(!aborted.exchange(true)) failure=why;
-    for(int fd:lane_fds) ::shutdown(fd,SHUT_RDWR);
+    for(auto* channel:lane_channels) channel->shutdown();
     changed.notify_all();
   }
   void check() {
     if(aborted.load()) {std::lock_guard<std::mutex> l(mutex); throw Error(failure.empty()?"transfer aborted":failure);}
   }
-  void add_lane(uint32_t id,int fd) {
+  void add_lane(uint32_t id,Channel* channel) {
     std::lock_guard<std::mutex> l(mutex);
     if(aborted || closing || id>=cfg.maximum || !lane_ids.insert(id).second)
       throw Error("invalid, duplicate, or expired data lane");
-    lane_fds.insert(fd); ++lanes; ++live;
+    lane_channels.insert(channel); ++lanes; ++live;
+    if(channel->quic()) quic_lanes=true;
   }
-  void remove_lane(int fd) {
-    std::lock_guard<std::mutex> l(mutex); lane_fds.erase(fd); --live; changed.notify_all();
+  void remove_lane(Channel* channel) {
+    std::lock_guard<std::mutex> l(mutex);
+    retired_progress+=socket_progress(channel->tcp_fd()).bytes;
+    lane_channels.erase(channel); --live; changed.notify_all();
+  }
+  struct Progress {uint64_t bytes=0; double rtt=0;};
+  // Kernel byte counts move continuously, unlike shard verification, which
+  // advances a whole shard at a time and makes one-second samples noisy.
+  static Progress socket_progress(int fd) {
+    if(fd<0) return {};  // QUIC lanes: progress falls back to verified bytes.
+    struct tcp_info info{};
+    socklen_t length=sizeof(info);
+    if(getsockopt(fd,IPPROTO_TCP,TCP_INFO,&info,&length)<0 ||
+       length<offsetof(struct tcp_info,tcpi_bytes_received)+sizeof(info.tcpi_bytes_received))
+      return {};
+    return {info.tcpi_bytes_acked+info.tcpi_bytes_received,info.tcpi_rtt/1e6};
+  }
+  Progress transport_progress() {
+    std::lock_guard<std::mutex> l(mutex);
+    Progress total{retired_progress,0};
+    for(auto* channel:lane_channels) {
+      auto p=socket_progress(channel->tcp_fd());
+      total.bytes+=p.bytes; total.rtt=std::max(total.rtt,p.rtt);
+    }
+    return total;
   }
   bool complete() const {return verified_count.load()==g.count;}
+  // Lowest offset that a future grant can start at.
+  uint64_t frontier() {
+    std::lock_guard<std::mutex> l(mutex);
+    return cursor<g.count ? g.offset(cursor) : g.size;
+  }
   std::vector<uint64_t> grant(uint32_t limit=MaxWindow) {
     std::lock_guard<std::mutex> l(mutex);
     if(aborted) throw Error(failure);
@@ -541,7 +576,8 @@ void recipe_sender(Channel& ch,Transfer& t,uint32_t lane_id) {
     auto ids=parse_batch(request.payload,t.cfg.window);
     if(ids.empty()) {ch.send(LaneDone,sequence,0);return;}
     t.reserve(ids);
-    auto batch=v2::send_batch(ch,t.source->fd.get(),pieces(t.g,ids),t.cfg.compression,t.use_basis);
+    auto batch=v2::send_batch(ch,t.source->fd.get(),pieces(t.g,ids),t.cfg.compression,t.use_basis,
+                              t.anchored?t.anchors.get():nullptr);
     accept_result(t,ids,batch);
     bool retire=t.manage_lanes && lane_id>=t.desired_lanes.load();
     ch.send(BatchSent,sequence,0,Bytes{uint8_t(retire)});
@@ -549,28 +585,41 @@ void recipe_sender(Channel& ch,Transfer& t,uint32_t lane_id) {
 }
 
 void recipe_receiver(Channel& ch,Transfer& t,uint32_t lane_id) {
-  struct Grant {uint64_t sequence;std::vector<uint64_t> ids;};
+  struct Grant {uint64_t sequence;std::vector<uint64_t> ids;uint64_t tile_bytes;};
   std::deque<Grant> pending;
   bool exhausted=false,retire=false;
   uint64_t sequence=0;
-  const size_t depth=t.use_basis?1:2;
+  // Anchored tiles travel right behind each grant, so basis lanes can pipeline
+  // like fresh ones. Unacknowledged tile frames stay far below any socket
+  // buffer, so neither peer can block writing while the other also writes.
+  const bool anchored=t.use_basis && t.anchored;
+  const size_t depth=anchored?8:(t.use_basis?1:3);
+  constexpr uint64_t TileBudget=48*1024;
+  uint64_t tile_bytes=0;
+  const int basis_fd=t.basis?t.basis->fd.get():-1;
   for(;;) {
     t.check();
-    while(!retire && !exhausted && pending.size()<depth) {
-      // Share the tail across lanes, including lanes still authenticating.
+    while(!retire && !exhausted && pending.size()<depth && (pending.empty() || tile_bytes<TileBudget)) {
+      // Leave ungranted work for every lane the peer may still add, including
+      // lanes still authenticating, rather than queueing it on the first lanes.
       uint64_t remaining=t.g.count-t.verified_count.load();
       auto sharing=uint32_t(std::max<uint64_t>(1,std::min<uint64_t>(t.cfg.window,
-          remaining/(depth*std::max<uint32_t>(1,t.cfg.initial)))));
+          remaining/(depth*std::max(t.cfg.maximum,t.cfg.initial)))));
       auto ids=t.grant(sharing);
       if(ids.empty()) {exhausted=true;break;}
       ch.send(Batch,++sequence,0,batch_payload(ids));
-      pending.push_back({sequence,std::move(ids)});
+      uint64_t sent=0;
+      if(anchored) {
+        sent=v2::advertise(ch,basis_fd,pieces(t.g,ids),*t.anchors,lane_id,t.frontier());
+        t.wire+=sent;tile_bytes+=sent;
+      }
+      pending.push_back({sequence,std::move(ids),sent});
     }
     if(pending.empty()) break;
     auto grant=std::move(pending.front());pending.pop_front();
-    int basis=t.basis?t.basis->fd.get():-1;
-    auto batch=v2::receive_batch(ch,t.target->file.get(),basis,pieces(t.g,grant.ids),
-                                 t.cfg.compression,t.use_basis);
+    tile_bytes-=grant.tile_bytes;
+    auto batch=v2::receive_batch(ch,t.target->file.get(),basis_fd,pieces(t.g,grant.ids),
+                                 t.cfg.compression,t.use_basis,anchored?t.anchors.get():nullptr);
     accept_result(t,grant.ids,batch);
     auto sent=expect(ch,BatchSent,1,false);
     if(sent.header.id!=grant.sequence || sent.header.offset!=0 ||
@@ -595,16 +644,21 @@ void transfer_lane(Channel& ch,Transfer& t,uint32_t id) {
 void run_lane(std::unique_ptr<Channel> ch,const std::shared_ptr<Transfer>& t,uint32_t id,bool registered=false) {
   bool attached=registered;
   try {
-    if(!attached) {t->add_lane(id,ch->fd());attached=true;}
+    if(!attached) {t->add_lane(id,ch.get());attached=true;}
     transfer_lane(*ch,*t,id);
   } catch(const std::exception& e) {
     try{send_error(*ch,e.what());}catch(...){}
     t->fail(e.what());
   }
-  if(attached)t->remove_lane(ch->fd());
+  if(attached)t->remove_lane(ch.get());
 }
 
-void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t) {
+// A lane connected during session setup. With the one-round-trip handshake it
+// may already have sent LANE2 for its index, before the OFFER arrived.
+struct SpareLane {std::unique_ptr<Channel> channel;bool announced=false;};
+using Spare=std::future<SpareLane>;
+
+void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t,std::vector<Spare>& spare) {
   if(t->complete())return;
   std::vector<std::thread> threads;
   struct JoinThreads {
@@ -615,12 +669,20 @@ void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t
   auto launch=[&] {
     uint32_t id=launched++;
     t->desired_lanes=launched;
-    try {threads.emplace_back([&,id] {
+    Spare ready;
+    if(id<spare.size()) ready=std::move(spare[id]);
+    try {threads.emplace_back([&,id,ready=std::move(ready)]() mutable {
       try {
-        auto ch=connect_channel(host,t->cfg.port,t->cfg.transport);
-        Encoder e;e.bytes(t->session.data(),16);e.bytes(t->secret.data(),32);e.u32(id);
-        ch->send(t->cfg.protocol==2?Lane2:Lane,0,0,e.data);
-        if(t->cfg.protocol==2) ch->use_v2();
+        // A lane connected during session setup skips its own handshakes.
+        SpareLane lane;
+        if(ready.valid()) try {lane=ready.get();} catch(const std::exception&) {lane={};}
+        if(!lane.channel) lane={connect_channel(host,t->cfg.port,t->cfg.transport),false};
+        auto& ch=lane.channel;
+        if(!lane.announced) {
+          Encoder e;e.bytes(t->session.data(),16);e.bytes(t->secret.data(),32);e.u32(id);
+          ch->send(t->cfg.protocol==2?Lane2:Lane,0,0,e.data);
+          if(t->cfg.protocol==2) ch->use_v2();
+        }
         expect(*ch,LaneOk,0);
         run_lane(std::move(ch),t,id);
       } catch(const std::exception& e) {t->fail(e.what());}
@@ -628,26 +690,57 @@ void run_client_lanes(const std::string& host,const std::shared_ptr<Transfer>& t
   };
   uint32_t initial=std::min<uint64_t>(t->cfg.initial,t->g.count-t->verified_count.load());
   for(uint32_t i=0;i<initial;++i)launch();
-  double previous_time=monotonic_seconds(),previous_rate=0;
-  uint64_t previous_bytes=t->verified.load();
-  bool probing=t->cfg.automatic;
-  // Work grants, rather than payload buffers, cover the application window.
+  // Automatic lanes probe in doubling steps. Each step settles before it is
+  // measured, so lanes still authenticating or ramping up on a long path are
+  // not judged early. A step stays only if it adds at least 10% throughput.
+  // Windows span at least 2 s: kernel counts briefly overstate new lanes while
+  // their receive buffers fill, and a longer window dilutes that fixed burst.
+  bool probing=t->cfg.automatic && launched<t->cfg.maximum;
+  // Basis transfers move little data per verified byte, so judge them by file
+  // progress; otherwise by kernel byte counts, which advance continuously.
+  bool kernel_counts=!t->use_basis;
+  uint32_t kept=launched;
+  double kept_rate=0;
+  double phase_start=monotonic_seconds(),window_start=0;
+  uint64_t window_bytes=0,window_verified=0;
+  bool measuring=false;
+  auto progress_bytes=[&](const Transfer::Progress& p) {
+    return kernel_counts ? p.bytes : t->verified.load();
+  };
   for(;;) {
     std::unique_lock<std::mutex> lock(t->mutex);
     t->changed.wait_for(lock,std::chrono::milliseconds(100));lock.unlock();
     if(t->aborted || (t->complete() && t->live==0)) break;
     auto now=monotonic_seconds();
-    if(probing && now-previous_time>=1.0) {
-      auto bytes=t->verified.load();double rate=double(bytes-previous_bytes)/(now-previous_time);
-      if(previous_rate>0 && rate<previous_rate*1.05) {
-        probing=false;
-        // The newest lane drains its batch, then performs the normal end exchange.
-        t->desired_lanes=std::max<uint32_t>(1,launched-1);
+    if(probing) {
+      auto p=t->transport_progress();
+      // New lanes need several round trips for TCP, TLS and authentication
+      // before they carry data.
+      const double settle=std::max(0.5,4*p.rtt),period=std::max(2.0,4*p.rtt);
+      if(!measuring && now-phase_start>=settle) {
+        measuring=true;window_start=now;window_bytes=progress_bytes(p);window_verified=t->verified.load();
+      } else if(measuring && now-window_start>=period) {
+        // Fall back to verified bytes if this kernel does not report TCP byte counts.
+        if(kernel_counts && p.bytes==window_bytes && t->verified.load()>window_verified) {
+          kernel_counts=false;
+          measuring=false;phase_start=now;
+          continue;
+        }
+        double rate=double(progress_bytes(p)-window_bytes)/(now-window_start);
+        measuring=false;phase_start=now;
+        if(kept_rate>0 && rate<kept_rate*1.10) {
+          probing=false;
+          // The added lanes drain their batches, then perform the normal end exchange.
+          t->desired_lanes=kept;
+        } else {
+          kept=launched;kept_rate=rate;
+          double remaining=double(t->g.size-t->verified.load());
+          if(launched<t->cfg.maximum && rate>0 && remaining>rate*(settle+period)) {
+            uint32_t add=std::min(launched,t->cfg.maximum-launched);
+            for(uint32_t i=0;i<add;++i)launch();
+          } else probing=false;
+        }
       }
-      if(probing && rate>0 && launched<t->cfg.maximum && double(t->g.size-bytes)>rate) {
-        previous_rate=rate;launch();
-      }
-      previous_time=now;previous_bytes=bytes;
     }
     // All successful workers finish only after the receiver exhausts its queue.
     if(t->live==0 && t->lanes==launched && !t->complete()) {t->fail("data lanes ended before file completion");break;}
@@ -696,6 +789,7 @@ void report(const Transfer& t,const Digest& manifest,const std::string& directio
       <<",\"logical_bytes\":"<<t.g.size<<",\"wire_bytes\":"<<t.wire
       <<",\"resumed_bytes\":"<<t.resumed<<",\"seconds\":"<<elapsed
       <<",\"mib_per_second\":"<<speed<<",\"streams\":"<<t.lanes
+      <<",\"transport\":\""<<(t.quic_lanes||std::string(t.transport)=="quic"?"quic":"tcp")<<"\""
       <<",\"manifest_sha256\":\""<<json_escape(hex(manifest))<<"\"}\n";
   } else if(!t.cfg.quiet) {
     std::cout<<direction<<" committed "<<t.g.size<<" bytes in "<<elapsed<<" s ("<<speed
@@ -746,6 +840,31 @@ int client(const std::string& command,const Options& options,const Config& origi
   if(sending && !original.basis_path.empty())
     throw Error("--basis is a receiver-side path; set it on serve for an upload");
   auto basis=open_basis(original.basis_path);
+  // Start the first data lanes' TCP, TLS and token handshakes alongside the
+  // control connection; on a long path this hides several round trips.
+  std::vector<Spare> spare;
+  const bool fixed_single=!original.automatic && original.initial==1;
+  const bool many_shards=!sending || uint64_t(source->initial.st_size)>original.chunk;
+  // With the one-round-trip handshake the client names the session, so lanes
+  // that will start at once can announce themselves before the OFFER arrives.
+  // A server hands work to every announced lane, so later lanes wait to announce.
+  const Bytes chosen_session=random_bytes(16),chosen_secret=random_bytes(32);
+  const uint32_t announce=original.protocol==1 ? 0 : std::min(original.initial,original.maximum);
+  // Automatic mode may double to four lanes; having them ready makes that step free.
+  const uint32_t ready_lanes=std::min(original.automatic?4u:original.initial,original.maximum);
+  if(!fixed_single && original.maximum>1 && many_shards)
+    for(uint32_t i=0;i<ready_lanes;++i)
+      spare.push_back(std::async(std::launch::async,
+        [host,port=original.port,transport=original.transport,i,announce,chosen_session,chosen_secret] {
+          SpareLane lane{connect_channel(host,port,transport),false};
+          if(lane.channel->fast() && i<announce) {
+            Encoder e;e.bytes(chosen_session.data(),16);e.bytes(chosen_secret.data(),32);e.u32(i);
+            lane.channel->send(Lane2,0,0,e.data);
+            lane.channel->use_v2();
+            lane.announced=true;
+          }
+          return lane;
+        }));
   auto channel=connect_channel(host,original.port,original.transport);
   uint8_t version=original.protocol;
   if(!version) version=channel->peer_v2()?2:1;
@@ -755,14 +874,30 @@ int client(const std::string& command,const Options& options,const Config& origi
   opening.u32(original.initial);opening.u32(original.maximum);opening.u32(original.window);opening.u8(original.compression);
   if(sending) opening.u64(uint64_t(source->initial.st_size));
   bool single=!original.automatic && original.initial==1;
-  if(version==2) opening.u8(uint8_t((basis?1:0)|(single?2:0)));
+  // Bit 2 offers anchored basis tiles, only to a server that advertised them.
+  const bool tiles=version==2 && channel->peer_tiles();
+  // Bit 3: one-round-trip open. The client names the session and says whether a
+  // pull may resume, so the server can answer OFFER and READY together.
+  const bool fast_open=version==2 && channel->fast();
+  bool may_resume=false;
+  if(fast_open && !sending) {
+    auto path=std::filesystem::path(output);
+    auto journal=path.parent_path()/("."+path.filename().string()+".srp.state");
+    may_resume=std::filesystem::exists(journal);
+  }
+  if(version==2) opening.u8(uint8_t((basis?1:0)|(single?2:0)|(tiles?4:0)|(fast_open?8:0)));
+  if(fast_open) {
+    opening.bytes(chosen_session.data(),16);opening.bytes(chosen_secret.data(),32);opening.u8(uint8_t(may_resume));
+  }
   channel->send(version==2?Open2:Open,0,0,opening.data);
   if(version==2) channel->use_v2();
   auto offer=expect(*channel,version==2?Offer2:Offer);Decoder d(offer.payload);
   auto size=d.u64(),chunk=d.u64();auto maximum=d.u32(),window=d.u32();auto compression=d.u8();
   auto session=d.bytes(16),secret=d.bytes(32);
+  if(fast_open && (session!=chosen_session || secret!=chosen_secret)) throw Error("server changed the session");
   uint8_t flags=version==2?d.u8():0;
-  if(flags>7 || (!sending && bool(flags&1)!=bool(basis)) || (!sending && (flags&2)))
+  if(flags>15 || (!sending && bool(flags&1)!=bool(basis)) || (!sending && (flags&2)) ||
+     ((flags&8) && (!tiles || !(flags&1))))
     throw Error("invalid SRP/2 offer features");
   d.end();
   if(chunk!=original.chunk || maximum<1 || maximum>original.maximum || window<1 || window>original.window || compression>2)
@@ -771,10 +906,15 @@ int client(const std::string& command,const Options& options,const Config& origi
   if(sending && size!=uint64_t(source->initial.st_size))throw Error("server changed upload size");
   if(!original.automatic && original.initial>maximum)throw Error("server stream cap below requested fixed stream count");
   Config c=original;c.protocol=version;c.maximum=maximum;c.initial=std::min(c.initial,maximum);c.window=window;
+  // Anchored basis transfers are short and CPU-bound per lane (hashing and
+  // reconstruction), too short for probing; start them on four lanes.
+  if(c.automatic && (flags&8)) c.initial=std::min(4u,maximum);
   auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,sending,started);
   t->manage_lanes=c.automatic;
+  t->transport=channel->quic()?"quic":"tcp";
   t->session=std::move(session);t->secret=std::move(secret);t->source=std::move(source);
   t->use_basis=flags&1;
+  t->anchored=flags&8;
   t->basis=std::move(basis);
   t->inline_lane=flags&4;
   if(version==2 && t->inline_lane!=(single || maximum==1 || t->g.count<=1))
@@ -787,21 +927,25 @@ int client(const std::string& command,const Options& options,const Config& origi
     t->target=std::make_unique<Target>(open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),
                                        path.filename().string(),t->g,version==2);
     bool resume=t->target->has_resume();
-    if(version==2) channel->send(PullState2,0,0,Bytes{uint8_t(resume)});
+    if(fast_open && !may_resume && resume) throw Error("a partial transfer appeared while opening; rerun to resume it");
+    if(version==2 && !(fast_open && !may_resume)) channel->send(PullState2,0,0,Bytes{uint8_t(resume)});
     if(version==1 || resume) receiver_resume(*channel,*t);
   }
   expect(*channel,Ready,0);
   try {
     if(t->inline_lane) inline_transfer(*channel,*t);
     else {
-      run_client_lanes(host,t);
+      run_client_lanes(host,t,spare);
       channel->send(LanesFinished,0,0);
     }
     auto digest=sending?sender_finish(*channel,*t):receiver_finish(*channel,*t);
     report(*t,digest,command);
   } catch(const std::exception& e) {
-    t->fail(e.what());try{send_error(*channel,e.what());}catch(...){}throw;
+    t->fail(e.what());try{send_error(*channel,e.what());}catch(...){}
+    channel.reset();spare.clear();drain_closing_channels();
+    throw;
   }
+  channel.reset();spare.clear();drain_closing_channels();
   return 0;
 }
 
@@ -810,6 +954,7 @@ struct Server {
   Fd root;
   std::mutex mutex;
   std::map<std::string,std::shared_ptr<Transfer>> sessions;
+  std::condition_variable session_added;
   std::atomic<bool> attempted_once{false},failed_once{false};
   std::atomic<bool> finished_once{false};
   std::atomic<uint32_t> controls{0};
@@ -824,13 +969,21 @@ struct Server {
     Decoder d(f.payload);
     auto id=d.bytes(16),secret=d.bytes(32);auto index=d.u32();d.end();
     std::shared_ptr<Transfer> t;
-    {std::lock_guard<std::mutex> lock(mutex);auto found=sessions.find(hex(id.data(),id.size()));
-      if(found==sessions.end())throw Error("unknown or expired transfer session");
-      t=found->second;}
+    {
+      // A one-round-trip client announces lanes before its OPEN is processed.
+      std::unique_lock<std::mutex> lock(mutex);
+      const auto key=hex(id.data(),id.size());
+      const bool waited=session_added.wait_for(lock,std::chrono::seconds(std::min(10,config.transport.timeout)),
+        [&] {return sessions.count(key)!=0;});
+      if(!waited)throw Error("unknown or expired transfer session");
+      t=sessions[key];
+    }
+    // A client may announce lanes before learning the transfer runs inline.
+    if(t->inline_lane && v2) return;
     if(v2!=(t->cfg.protocol==2) || t->inline_lane) throw Error("data lane does not match session mode");
     if(CRYPTO_memcmp(t->secret.data(),secret.data(),32)!=0)throw Error("invalid data lane secret");
-    t->add_lane(index,ch->fd());
-    try{ch->send(LaneOk,0,0);}catch(...) {t->remove_lane(ch->fd());throw;}
+    t->add_lane(index,ch.get());
+    try{ch->send(LaneOk,0,0);}catch(...) {t->remove_lane(ch.get());throw;}
     run_lane(std::move(ch),t,index,true);
   }
   void control(std::unique_ptr<Channel>& ch,const Frame& f) {
@@ -842,8 +995,13 @@ struct Server {
     check_leaf(name);auto chunk=d.u64();auto initial=d.u32(),maximum=d.u32(),window=d.u32();auto compression=d.u8();
     uint64_t size=mode==1?d.u64():0;
     uint8_t flags=v2?d.u8():0;
-    if(flags>3 || (mode==1 && (flags&1)) || ((flags&2) && initial!=1))
+    if(flags>15 || (mode==1 && (flags&1)) || ((flags&2) && initial!=1) || ((flags&8) && !ch->fast()))
       throw Error("invalid SRP/2 opening options");
+    Bytes chosen_session,chosen_secret;
+    bool may_resume=true;
+    if(flags&8) {chosen_session=d.bytes(16);chosen_secret=d.bytes(32);auto hint=d.u8();
+      if(hint>1) throw Error("invalid SRP/2 opening options");
+      may_resume=hint;}
     d.end();
     if((mode!=1 && mode!=2) || initial<1 || initial>maximum || maximum>MaxLanes || maximum<1 || window<1 || window>MaxWindow || compression>2)
       throw Error("invalid transfer negotiation");
@@ -854,19 +1012,24 @@ struct Server {
     std::unique_ptr<Source> source;
     if(mode==2) {source=std::make_unique<Source>(openat(root.get(),name.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC));size=uint64_t(source->initial.st_size);}
     auto t=std::make_shared<Transfer>(Geometry(size,chunk),c,mode==2,started);t->source=std::move(source);
+    t->transport=ch->quic()?"quic":"tcp";
+    if(flags&8) {t->session=chosen_session;t->secret=chosen_secret;}
     if(mode==1) {
       if(v2) t->basis=open_basis(c.basis_path);
       t->target=std::make_unique<Target>(dup(root.get()),name,t->g,v2);
     }
     t->use_basis=bool(t->basis) || bool(flags&1);
+    t->anchored=t->use_basis && (flags&4) && config.transport.advertise_v2;
     t->inline_lane=v2 && ((flags&2) || c.maximum==1 || t->g.count<=1);
     auto key=hex(t->session.data(),t->session.size());
+    {std::lock_guard<std::mutex> lock(mutex);if(sessions.count(key)) throw Error("transfer session already in use");}
     try {
       bool resume=t->target && t->target->has_resume();
       auto offer=offer_payload(*t);
-      if(v2) offer.u8(uint8_t(t->use_basis)|(resume?2:0)|(t->inline_lane?4:0));
+      if(v2) offer.u8(uint8_t(t->use_basis)|(resume?2:0)|(t->inline_lane?4:0)|(t->anchored?8:0));
       ch->send(v2?Offer2:Offer,0,0,offer.data);
-      if(v2 && t->sender) {
+      if(v2 && t->sender && !may_resume) resume=false;
+      else if(v2 && t->sender) {
         auto reply=expect(*ch,PullState2,1);
         if(reply.payload.size()!=1 || reply.payload[0]>1) throw Error("invalid pull resume state");
         resume=reply.payload[0];
@@ -874,9 +1037,11 @@ struct Server {
       if(!v2 || resume) {
         if(t->sender) sender_resume(*ch,*t);else receiver_resume(*ch,*t);
       }
-      if(!t->inline_lane) {
+      {
+        // Inline sessions are listed too, so a lane announced for one fails at once.
         std::lock_guard<std::mutex> lock(mutex);sessions.emplace(key,t);
       }
+      session_added.notify_all();
       ch->send(Ready,0,0);
       Digest digest{};
       if(t->inline_lane) inline_transfer(*ch,*t);
@@ -897,7 +1062,9 @@ struct Server {
   void connection(std::unique_ptr<Channel> ch) {
     bool owns_once=false;
     try {
-      auto first=ch->receive(ControlLimit);
+      Frame first;
+      // Clients may pre-connect authenticated lanes and close unused ones.
+      try {first=ch->receive(ControlLimit);} catch(const std::exception&) {return;}
       if(first.header.type==Open || first.header.type==Open2) {
         if(once) {
           bool expected=false;
@@ -924,13 +1091,43 @@ int serve(const Options& options,const Config& config) {
   auto directory=options.get("dir");if(directory.empty())throw Error("serve requires --dir DIR");
   if(!config.basis_path.empty()) (void)open_basis(config.basis_path);
   Server server(config,open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),options.has("once"));
-  Fd listener(listen_tcp(options.get("host","127.0.0.1"),config.port));
-  if(!config.quiet)std::cerr<<"listening on "<<options.get("host","127.0.0.1")<<":"<<config.port<<"\n";
+  const auto host=options.get("host","127.0.0.1");
+  const auto& mode=config.transport.transport;
+  Fd listener(mode=="quic" ? -1 : listen_tcp(host,config.port));
+  // QUIC listens on the same port number over UDP. In auto mode a build or
+  // port without QUIC simply serves TCP.
+  std::unique_ptr<QuicServer> quic;
+  std::mutex quic_mutex;
+  std::vector<std::future<void>> quic_workers;
+  if(mode!="tcp" && !config.transport.plain) {
+    try {
+      quic=std::make_unique<QuicServer>(host,config.port,config.transport,[&](std::unique_ptr<Channel> channel) {
+        std::lock_guard<std::mutex> lock(quic_mutex);
+        quic_workers.push_back(std::async(std::launch::async,[&server,channel=std::move(channel)]() mutable {
+          try {authenticate_accepted(*channel,server.config.transport);}
+          catch(const std::exception& e) {
+            if(!server.config.quiet) {std::lock_guard<std::mutex> lock(output_mutex);std::cerr<<"authentication: "<<e.what()<<"\n";}
+            return;
+          }
+          server.connection(std::move(channel));
+        }));
+      });
+    } catch(const std::exception& e) {
+      if(mode=="quic") throw;
+      if(!config.quiet && quic_available()) std::cerr<<"QUIC unavailable: "<<e.what()<<"\n";
+    }
+  }
+  if(!config.quiet)std::cerr<<"listening on "<<host<<":"<<config.port<<(quic?(listener.get()>=0?" (TCP and QUIC)":" (QUIC)"):"")<<"\n";
   std::vector<std::future<void>> workers;
-  while(!server.finished_once) {
-    workers.erase(std::remove_if(workers.begin(),workers.end(),[](auto& worker) {
+  auto prune=[](std::vector<std::future<void>>& list) {
+    list.erase(std::remove_if(list.begin(),list.end(),[](auto& worker) {
       if(worker.wait_for(std::chrono::seconds(0))==std::future_status::ready){worker.get();return true;}return false;
-    }),workers.end());
+    }),list.end());
+  };
+  while(!server.finished_once) {
+    prune(workers);
+    {std::lock_guard<std::mutex> lock(quic_mutex);prune(quic_workers);}
+    if(listener.get()<0) {std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;}
     struct pollfd pfd{listener.get(),POLLIN,0};
     int ready=poll(&pfd,1,200);
     if(ready<0) {if(errno==EINTR)continue;throw Error(errno_text("poll listener"));}
@@ -948,6 +1145,11 @@ int serve(const Options& options,const Config& config) {
     } catch(const std::exception& e) {if(!config.quiet)std::cerr<<"accept: "<<e.what()<<"\n";}
   }
   listener.reset();for(auto& worker:workers)worker.get();
+  {std::vector<std::future<void>> pending;
+   {std::lock_guard<std::mutex> lock(quic_mutex);pending.swap(quic_workers);}
+   for(auto& worker:pending)worker.get();}
+  quic.reset();
+  drain_closing_channels();
   return server.once && server.failed_once.load() ? 1 : 0;
 }
 } // namespace
@@ -956,7 +1158,7 @@ int peer_main(const std::string& command,const Args& args) {
   double started=monotonic_seconds();
   auto options=parse_options(args,{"plain","once","json","quiet","help"});
   const std::set<std::string> known={"dir","host","port","once","name","output","streams","max-streams",
-    "chunk-size","window","compression","protocol","basis","plain","cert","key","pin","ca","token-file","timeout","json","quiet","congestion","help"};
+    "chunk-size","window","compression","protocol","basis","plain","cert","key","pin","ca","token-file","timeout","json","quiet","congestion","transport","help"};
   for(const auto& pair:options.values)if(!known.count(pair.first))throw Error("unknown peer option --"+pair.first);
   auto c=config(options,command=="serve");
   if(command=="serve")return serve(options,c);
