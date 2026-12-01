@@ -88,7 +88,7 @@ class Channel {
   Fd fd_; SSL_CTX* ctx_=nullptr; SSL* ssl_=nullptr;
   int timeout_=60;
   uint8_t version_=1;
-  bool peer_v2_=false;
+  bool peer_v2_=false, peer_tiles_=false;
   double absolute_deadline_=0;
   double io_deadline() const;
   void wait_io(short events,double deadline);
@@ -101,6 +101,9 @@ public:
   void use_v2() {version_=2;}
   void set_peer_v2(bool value) {peer_v2_=value;}
   bool peer_v2() const {return peer_v2_;}
+  void set_peer_tiles(bool value) {peer_tiles_=value;}
+  // The server supports SRP/2 content-anchored basis tiles (Shard Rush 0.3.0+).
+  bool peer_tiles() const {return peer_tiles_;}
   void set_timeout(int seconds) {timeout_=seconds;}
   void set_deadline(double deadline) {absolute_deadline_=deadline;}
   void setup_tls(const TransportOptions& options,bool server,const std::string& host="");

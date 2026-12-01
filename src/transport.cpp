@@ -51,9 +51,16 @@ void authenticate(Channel& c,const TransportOptions& o,bool server) {
   const std::string client_domain="SRP1 client authentication v1";
   const std::string server_domain="SRP1 server authentication v1";
   constexpr std::array<uint8_t,8> capabilities{'S','R','P','2',0,'C','A','P'};
+  // Released 0.2.0 clients compare only the first eight bytes. The next eight
+  // advertise anchored basis tiles; 16 random server bytes and the client's
+  // 32-byte nonce still make every proof fresh.
+  constexpr std::array<uint8_t,8> tiles{'T','I','L','E','S',0,0,1};
   if(server){
     Bytes nonce=random_bytes(32);
-    if(o.advertise_v2) std::copy(capabilities.begin(),capabilities.end(),nonce.begin());
+    if(o.advertise_v2) {
+      std::copy(capabilities.begin(),capabilities.end(),nonce.begin());
+      std::copy(tiles.begin(),tiles.end(),nonce.begin()+8);
+    }
     c.send(1,0,0,nonce);
     Frame f=c.receive(1024);
     if(f.header.type!=2||f.header.flags||f.header.id||f.header.offset||f.payload.size()!=64)throw Error("invalid authentication frame");
@@ -69,6 +76,7 @@ void authenticate(Channel& c,const TransportOptions& o,bool server) {
     Frame r=c.receive(1024);Digest expected=auth_digest(o.token,server_domain,f.payload,nonce);
     if(r.header.type!=3||r.header.flags||r.header.id||r.header.offset||r.payload.size()!=32||CRYPTO_memcmp(expected.data(),r.payload.data(),32)!=0)throw Error("server authentication failed");
     c.set_peer_v2(std::equal(capabilities.begin(),capabilities.end(),f.payload.begin()));
+    c.set_peer_tiles(c.peer_v2() && std::equal(tiles.begin(),tiles.end(),f.payload.begin()+8));
   }
 }
 void save_new(const std::string& path,const std::string& data,mode_t mode) {

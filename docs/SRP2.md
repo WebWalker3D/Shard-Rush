@@ -15,7 +15,10 @@ with the eight bytes `53 52 50 32 00 43 41 50` and follows them with 24
 cryptographically random bytes. Both HMAC proofs cover the entire challenge.
 The client reads the capability after checking the server proof. A released
 0.1.0 client can use that challenge normally. A server limited to version 1
-uses the original random challenge.
+uses the original random challenge. Shard Rush 0.3.0 servers also write
+`54 49 4C 45 53 00 00 01` (`TILES`, two zero bytes, 1) in challenge bytes 8
+through 15 to advertise anchored basis tiles. The remaining 16 bytes stay
+random. A 0.2.0 client compares only the first eight bytes.
 
 The default client chooses the highest shared version. Explicit version 2
 requires the advertised capability. Explicit version 1 selects the legacy
@@ -27,8 +30,8 @@ encoding. The following messages have zero flags, id and offset.
 
 | Message | Envelope | Payload and effect |
 |---|---|---|
-| OPEN2 (26) | SRP1 | SRP/1 OPEN fields, followed by a u8 bit mask. Bit 0 means the pulling client has a local basis. Bit 1 means the client requested a single fixed lane. |
-| OFFER2 (27) | SRP2 | SRP/1 OFFER fields, followed by a u8 bit mask. Bit 0 enables basis advertisements. Bit 1 requests upload resume negotiation. Bit 2 selects data on the control connection. |
+| OPEN2 (26) | SRP1 | SRP/1 OPEN fields, followed by a u8 bit mask. Bit 0 means the pulling client has a local basis. Bit 1 means the client requested a single fixed lane. Bit 2 offers anchored basis tiles; a client sets it only after the server advertised them. |
+| OFFER2 (27) | SRP2 | SRP/1 OFFER fields, followed by a u8 bit mask. Bit 0 enables basis advertisements. Bit 1 requests upload resume negotiation. Bit 2 selects data on the control connection. Bit 3 selects anchored tiles (TILES frames and BASIS_RANGE). The server sets it only when the client offered bit 2 and a basis is in use. |
 | PULL_STATE2 (29) | SRP2 | One byte, 0 for fresh work or 1 if the pulling receiver has saved ranges to validate. |
 | LANE2 (28) | SRP1 | Same session id, secret and lane index as LANE. The server checks that the session uses version 2 and allows separate lanes. LANE_OK and following frames use SRP2. |
 
@@ -59,8 +62,12 @@ by one. A fresh lane can queue up to two nonempty grants, allowing the sender
 to continue after a batch without waiting for its round-trip acknowledgement.
 A basis-enabled lane uses one outstanding grant, since the receiver also sends
 that batch's content signatures. Scheduling divides the remaining work among
-the negotiated starting lanes and respects the configured window. The adaptive
-client can add lanes and ask a surplus lane to drain. A retiring lane finishes
+the maximum number of lanes and respects the configured window, so lanes
+added later still find work. The adaptive client starts with two lanes and
+doubles them while each step adds at least 10% throughput. It measures
+progress with kernel TCP byte counters and lets each step settle for at least
+0.5 s or four round trips. It asks surplus lanes to drain when a step does not
+help. A retiring lane finishes
 its outstanding grants before closing.
 
 For each grant, the sender and receiver use [BASIS and RECIPE frames](SRP2-WIRE.md).
@@ -98,8 +105,9 @@ uses explicit zero writes. Filesystem-reported source holes can skip reads.
 A dense file can encounter an out-of-space error during reconstruction.
 Journal rehashing and publication retain the same integrity guarantees.
 
-Basis matches are limited to the current grant. A file-wide rearrangement can
-therefore need substantial literal traffic. A dense first copy of unrelated
+Basis matches are limited to the current grant, plus 4 MiB on each side with
+anchored tiles. A file-wide rearrangement can therefore need substantial
+literal traffic. A dense first copy of unrelated
 pseudorandom or encrypted bytes will send roughly the file size. Public HTTP(S)
 downloads use the existing [HTTP adapter](HTTP.md). The new peer protocol
 requires a Shard Rush endpoint on both sides.

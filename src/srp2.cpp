@@ -10,17 +10,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 #include <zstd.h>
 
 namespace sr::v2 {
 namespace {
-constexpr uint8_t Basis = 42, Recipe = 43;
+constexpr uint8_t Basis = 42, Recipe = 43, Tiles = 44;
 constexpr uint32_t KiB = 1024, MinTile = 16 * KiB, MaxTile = 128 * KiB, Grid = 64 * KiB;
 constexpr uint32_t MaxPiece = 4 * 1024 * KiB, DescriptorSize = 13;
 constexpr uint32_t MaxGrant = 32;
 constexpr uint64_t HeaderSize = 32;
+// Content-anchored basis tiles: smaller tiles, cut from content that precedes
+// each region so both peers find the same boundaries regardless of shard edges.
+constexpr uint32_t AMinTile = 8 * KiB, AMaxTile = 64 * KiB, AMask = 0x1fff;
+constexpr uint64_t Lookback = 2 * AMaxTile, Margin = 4 * 1024 * KiB;
+constexpr uint32_t KeySize = 12, TileRecord = 2 + KeySize, WindowHeader = 12;
 
-enum Kind : uint8_t { Raw, Zstd, Zero, Copy, FromBasis };
+enum Kind : uint8_t { Raw, Zstd, Zero, Copy, FromBasis, BasisRange };
 struct Op {
   Kind kind;
   uint32_t length, arg = 0, extra = 0;
@@ -28,9 +34,25 @@ struct Op {
 struct Range {
   uint32_t piece, offset, length;
 };
+struct TileKey {
+  std::array<uint8_t, KeySize> digest;
+  uint32_t length;
+  bool operator==(const TileKey& other) const {return length == other.length && digest == other.digest;}
+};
+struct TileKeyHash {
+  size_t operator()(const TileKey& key) const {
+    uint64_t value;
+    std::memcpy(&value, key.digest.data(), sizeof(value));
+    return size_t(value ^ key.length);
+  }
+};
 struct Catalog {
   std::vector<Range> ranges;
   std::map<Digest, uint32_t> by_digest;
+  // Anchored mode: sender side maps tiles to basis offsets; receiver side keeps
+  // the advertised basis spans that BASIS_RANGE references must stay inside.
+  std::unordered_map<TileKey, uint64_t, TileKeyHash> tiles;
+  std::vector<std::pair<uint64_t, uint64_t>> spans;
 };
 
 void validate_grant(const std::vector<Piece>& grant, uint8_t compression) {
@@ -44,6 +66,10 @@ void validate_grant(const std::vector<Piece>& grant, uint8_t compression) {
 
 uint32_t max_tiles(uint64_t length) {
   return uint32_t((length + MinTile - 1) / MinTile);
+}
+// Every tile overlapping a shard yields at most one operation; edge tiles may be partial.
+uint32_t max_ops(uint64_t length, bool anchored) {
+  return anchored ? uint32_t((length + AMinTile - 1) / AMinTile + 3) : max_tiles(length);
 }
 
 Header expect_header(Channel& ch, uint8_t type, const Piece& piece, uint64_t limit) {
@@ -80,6 +106,141 @@ uint32_t tile_length(const uint8_t* data, uint32_t remaining, bool cdc) {
     if ((state & 0x7fff) == 0) return i + 1;
   }
   return limit;
+}
+
+uint32_t anchored_length(const uint8_t* data, uint32_t remaining) {
+  const uint32_t limit = std::min(remaining, AMaxTile);
+  uint64_t state = 0;
+  for (uint32_t i = AMinTile; i < limit; ++i) {
+    state = (state << 1) + gear[data[i]];
+    if ((state & AMask) == 0) return i + 1;
+  }
+  return limit;
+}
+
+// Streams anchored tiles from `start` to the end of a file through a bounded buffer.
+class TileScanner {
+  int fd_;
+  uint64_t end_, position_, buffer_start_ = 0;
+  Bytes buffer_;
+public:
+  TileScanner(int fd, uint64_t start, uint64_t end) : fd_(fd), end_(end), position_(start) {}
+  bool next(uint64_t& offset, uint32_t& length, const uint8_t*& data) {
+    if (position_ >= end_) return false;
+    const auto want = uint32_t(std::min<uint64_t>(AMaxTile, end_ - position_));
+    if (position_ < buffer_start_ || position_ + want > buffer_start_ + buffer_.size()) {
+      buffer_start_ = position_;
+      buffer_.resize(size_t(std::min<uint64_t>(1024 * KiB, end_ - position_)));
+      pread_all(fd_, buffer_.data(), buffer_.size(), buffer_start_);
+    }
+    data = buffer_.data() + (position_ - buffer_start_);
+    length = anchored_length(data, want);
+    offset = position_;
+    position_ += length;
+    return true;
+  }
+};
+
+TileKey tile_key(const uint8_t* data, uint32_t length) {
+  auto digest = sha256(data, length);
+  TileKey key{{}, length};
+  std::copy(digest.begin(), digest.begin() + KeySize, key.digest.begin());
+  return key;
+}
+
+uint64_t file_size(int fd, const char* what) {
+  struct stat st{};
+  if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0)
+    throw Error(std::string("SRP/2 ") + what + " must be an open regular file");
+  return uint64_t(st.st_size);
+}
+
+uint64_t tiles_limit(const std::vector<Piece>& grant) {
+  uint64_t limit = 4;
+  for (const auto& piece : grant)
+    limit += WindowHeader + uint64_t(TileRecord) * ((piece.length + 2 * Margin + AMaxTile) / AMinTile + 2);
+  return limit;
+}
+
+// Receiver: advertise anchored tiles for each granted range plus a margin, so
+// content shifted across shard edges, or by up to the margin, can be matched.
+void advertise_tiles(Channel& ch, int fd, const std::vector<Piece>& grant, Catalog& catalog, Stats& stats) {
+  const auto size = file_size(fd, "basis");
+  std::vector<std::pair<uint64_t, uint64_t>> wanted;
+  for (const auto& piece : grant) {
+    const uint64_t low = piece.offset > Margin ? piece.offset - Margin : 0;
+    const uint64_t high = std::min(size, piece.offset + piece.length + Margin);
+    if (low < high) wanted.push_back({low, high});
+  }
+  std::sort(wanted.begin(), wanted.end());
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  for (const auto& span : wanted) {
+    if (!merged.empty() && span.first <= merged.back().second)
+      merged.back().second = std::max(merged.back().second, span.second);
+    else merged.push_back(span);
+  }
+  Encoder windows;
+  uint32_t count = 0;
+  for (const auto& [low, high] : merged) {
+    TileScanner scanner(fd, low > Lookback ? low - Lookback : 0, size);
+    Encoder records;
+    uint32_t tiles = 0;
+    uint64_t first = 0, last = 0, offset;
+    uint32_t length;
+    const uint8_t* data;
+    while (scanner.next(offset, length, data) && offset < high) {
+      if (offset < low) continue;
+      if (!tiles) first = offset;
+      const auto key = tile_key(data, length);
+      records.u8(uint8_t((length - 1) >> 8));
+      records.u8(uint8_t(length - 1));
+      records.bytes(key.digest.data(), key.digest.size());
+      last = offset + length;
+      ++tiles;
+    }
+    if (!tiles) continue;
+    windows.u64(first);
+    windows.u32(tiles);
+    windows.bytes(records.data.data(), records.data.size());
+    catalog.spans.push_back({first, last});
+    ++count;
+  }
+  Encoder frame;
+  frame.u32(count);
+  frame.bytes(windows.data.data(), windows.data.size());
+  if (frame.data.size() > tiles_limit(grant)) throw Error("SRP/2 tile advertisement exceeds its bound");
+  ch.send(Tiles, grant.front().id, grant.front().offset, frame.data);
+  stats.wire_bytes += HeaderSize + frame.data.size();
+}
+
+void read_tiles(Channel& ch, const std::vector<Piece>& grant, Catalog& catalog, Stats& stats) {
+  const auto limit = tiles_limit(grant);
+  auto header = expect_header(ch, Tiles, grant.front(), limit);
+  auto bytes = ch.receive_payload(header, limit);
+  Decoder d(bytes);
+  const auto count = d.u32();
+  if (count > grant.size()) throw Error("invalid SRP/2 tile window count");
+  uint64_t previous_end = 0;
+  for (uint32_t w = 0; w < count; ++w) {
+    const auto start = d.u64();
+    const auto tiles = d.u32();
+    if (!tiles || start < previous_end || tiles > d.remaining() / TileRecord)
+      throw Error("invalid SRP/2 tile window");
+    uint64_t position = start;
+    for (uint32_t i = 0; i < tiles; ++i) {
+      const uint32_t high = d.u8(), low = d.u8();
+      const uint32_t length = ((high << 8) | low) + 1;
+      auto value = d.bytes(KeySize);
+      TileKey key{{}, length};
+      std::copy(value.begin(), value.end(), key.digest.begin());
+      catalog.tiles.emplace(key, position);
+      if (position > std::numeric_limits<uint64_t>::max() - length) throw Error("invalid SRP/2 tile offset");
+      position += length;
+    }
+    previous_end = position;
+  }
+  d.end();
+  stats.wire_bytes += HeaderSize + bytes.size();
 }
 
 void advertise_basis(Channel& ch, int fd, const std::vector<Piece>& grant, Catalog& catalog, Stats& stats) {
@@ -190,9 +351,14 @@ bool previous_equal(int fd, const std::vector<Piece>& grant, uint32_t index, con
   return std::memcmp(data, current.data() + p, length) == 0;
 }
 
+uint64_t range_offset(const Op& op) {return (uint64_t(op.arg) << 32) | op.extra;}
+
 void append_op(std::vector<Op>& ops, Op op) {
   if (!ops.empty() && (op.kind == Raw || op.kind == Zero) && ops.back().kind == op.kind)
     ops.back().length += op.length;
+  else if (!ops.empty() && op.kind == BasisRange && ops.back().kind == BasisRange &&
+           range_offset(ops.back()) + ops.back().length == range_offset(op))
+    ops.back().length += op.length;  // Contiguous basis runs become one operation.
   else ops.push_back(op);
 }
 
@@ -225,6 +391,50 @@ std::vector<Op> make_recipe(int fd, const std::vector<Piece>& grant, uint32_t in
   return ops;
 }
 
+// Sender, anchored mode: cut tiles from content before the shard so boundaries
+// agree with the receiver's, and clip tiles that cross either shard edge.
+std::vector<Op> make_anchored_recipe(int fd, uint64_t size, const std::vector<Piece>& grant, uint32_t index,
+                                     const Bytes& raw, const Catalog& catalog, EncoderState& state) {
+  const auto& piece = grant[index];
+  const uint64_t start = piece.offset, end = piece.offset + piece.length;
+  std::vector<Op> ops;
+  TileScanner scanner(fd, start > Lookback ? start - Lookback : 0, size);
+  uint64_t offset;
+  uint32_t length;
+  const uint8_t* data;
+  uint64_t covered = start;
+  while (covered < end && scanner.next(offset, length, data)) {
+    const uint64_t tile_end = offset + length;
+    if (tile_end <= start) continue;
+    const uint64_t low = std::max(offset, start), high = std::min(tile_end, end);
+    const auto segment = uint32_t(high - low);
+    const bool whole = offset >= start && tile_end <= end;
+    const auto p = uint32_t(low - start);
+    Op op{Raw, segment};
+    const auto sample = whole ? fingerprint(raw.data() + p, segment) : 1;
+    if (whole && !sample && zero_span(raw.data() + p, segment)) op.kind = Zero;
+    if (op.kind == Raw && !catalog.tiles.empty()) {
+      auto it = catalog.tiles.find(tile_key(data, length));
+      if (it != catalog.tiles.end()) {
+        const uint64_t at = it->second + (low - offset);
+        op = {BasisRange, segment, uint32_t(at >> 32), uint32_t(at)};
+      }
+    }
+    if (whole && op.kind != Zero) {
+      auto [seen, inserted] = state.seen.emplace(sample, Range{index, p, segment});
+      if (!inserted) {
+        if (op.kind == Raw && previous_equal(fd, grant, index, raw, p, segment, seen->second, state.prior))
+          op = {Copy, segment, seen->second.piece, seen->second.offset};
+        seen->second = {index, p, segment};
+      }
+    }
+    append_op(ops, op);
+    covered = high;
+  }
+  if (covered != end) throw Error("source ended inside an SRP/2 shard");
+  return ops;
+}
+
 bool try_compression(const uint8_t* data, uint32_t length, uint8_t mode) {
   if (!mode) return false;
   if (mode == 1) return true;
@@ -242,13 +452,13 @@ bool try_compression(const uint8_t* data, uint32_t length, uint8_t mode) {
 uint32_t encoded_size(const Op& op) {
   if (op.kind == Raw) return op.length;
   if (op.kind == Zstd) return op.arg;
-  return 0;
+  return 0;  // ZERO, COPY, BASIS and BASIS_RANGE carry no body.
 }
 void account(const Op& op, Stats& s) {
   switch (op.kind) {
     case Raw: case Zstd: s.literal_bytes += op.length; break;
     case Zero: s.zero_bytes += op.length; break;
-    case FromBasis: s.basis_bytes += op.length; break;
+    case FromBasis: case BasisRange: s.basis_bytes += op.length; break;
     case Copy: s.repeat_bytes += op.length; break;
   }
 }
@@ -294,13 +504,13 @@ void send_recipe(Channel& ch, const Piece& piece, const Bytes& raw, std::vector<
 }
 
 std::vector<Op> read_descriptors(Channel& ch, const Header& header, const std::vector<Piece>& grant,
-                                 uint32_t index, const Catalog& catalog, uint8_t compression) {
+                                 uint32_t index, const Catalog& catalog, uint8_t compression, bool anchored) {
   const auto& piece = grant[index];
   if (header.length < 4 + DescriptorSize + 32) throw Error("truncated SRP/2 recipe");
   Bytes count_bytes(4);
   ch.read(count_bytes.data(), count_bytes.size());
   auto count = Decoder(count_bytes).u32();
-  if (!count || count > max_tiles(piece.length)) throw Error("invalid SRP/2 operation count");
+  if (!count || count > max_ops(piece.length, anchored)) throw Error("invalid SRP/2 operation count");
   uint64_t expected = 4 + uint64_t(count) * DescriptorSize + 32;
   if (expected > header.length) throw Error("SRP/2 descriptor list exceeds frame");
   Bytes descriptors(count * DescriptorSize);
@@ -311,7 +521,8 @@ std::vector<Op> read_descriptors(Channel& ch, const Header& header, const std::v
   uint32_t position = 0;
   for (uint32_t i = 0; i < count; ++i) {
     auto kind = d.u8();
-    if (kind > FromBasis) throw Error("unknown SRP/2 operation");
+    if (kind > BasisRange || (kind == FromBasis && anchored) || (kind == BasisRange && !anchored))
+      throw Error("unknown SRP/2 operation");
     Op op{Kind(kind), d.u32(), d.u32(), d.u32()};
     if (!op.length || op.length > piece.length - position) throw Error("invalid SRP/2 operation length");
     switch (op.kind) {
@@ -332,6 +543,15 @@ std::vector<Op> read_descriptors(Channel& ch, const Header& header, const std::v
         if (op.arg >= catalog.ranges.size() || catalog.ranges[op.arg].length != op.length || op.extra)
           throw Error("invalid SRP/2 basis reference");
         break;
+      case BasisRange: {
+        // References must stay inside a span this receiver advertised for the batch.
+        const auto at = range_offset(op);
+        const bool inside = std::any_of(catalog.spans.begin(), catalog.spans.end(), [&](const auto& span) {
+          return at >= span.first && at <= span.second && op.length <= span.second - at;
+        });
+        if (!inside) throw Error("invalid SRP/2 basis range");
+        break;
+      }
     }
     expected += encoded_size(op);
     position += op.length;
@@ -396,6 +616,7 @@ Digest reconstruct(Channel& ch, int fd, int basis, const std::vector<Piece>& gra
           pread_all(basis, out, op.length, grant[r.piece].offset + r.offset);
           break;
         }
+        case BasisRange: pread_all(basis, out, op.length, range_offset(op)); break;
         case Copy:
           if (op.arg == index) std::memcpy(out, state.raw.data() + op.extra, op.length);
           else pread_all(fd, out, op.length, grant[op.arg].offset + op.extra);
@@ -425,11 +646,17 @@ bool wholly_sparse(int fd, const Piece& piece) {
 }
 } // namespace
 
-Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t compression, bool use_basis) {
+Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t compression, bool use_basis,
+                  bool anchored) {
   validate_grant(grant, compression);
+  anchored = anchored && use_basis;
   Result result;
   Catalog catalog;
-  if (use_basis) read_basis(ch, grant, catalog, result.stats);
+  if (use_basis) {
+    if (anchored) read_tiles(ch, grant, catalog, result.stats);
+    else read_basis(ch, grant, catalog, result.stats);
+  }
+  const uint64_t size = anchored ? file_size(fd, "source") : 0;
   EncoderState state;
   Bytes raw;
   for (uint32_t index = 0; index < grant.size(); ++index) {
@@ -443,7 +670,8 @@ Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t 
     }
     raw.resize(piece.length);
     pread_all(fd, raw.data(), raw.size(), piece.offset);
-    auto ops = make_recipe(fd, grant, index, raw, catalog, use_basis, state);
+    auto ops = anchored ? make_anchored_recipe(fd, size, grant, index, raw, catalog, state)
+                        : make_recipe(fd, grant, index, raw, catalog, use_basis, state);
     auto digest = ops.size() == 1 && ops.front().kind == Zero ?
       zero_digest(uint32_t(piece.length)) : sha256(raw.data(), raw.size());
     send_recipe(ch, piece, raw, ops, digest, compression, result.stats);
@@ -453,17 +681,21 @@ Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t 
 }
 
 Result receive_batch(Channel& ch, int fd, int basis_fd, const std::vector<Piece>& grant,
-                     uint8_t compression, bool use_basis) {
+                     uint8_t compression, bool use_basis, bool anchored) {
   validate_grant(grant, compression);
+  anchored = anchored && use_basis;
   Result result;
   Catalog catalog;
-  if (use_basis) advertise_basis(ch, basis_fd, grant, catalog, result.stats);
+  if (use_basis) {
+    if (anchored) advertise_tiles(ch, basis_fd, grant, catalog, result.stats);
+    else advertise_basis(ch, basis_fd, grant, catalog, result.stats);
+  }
   DecoderState state;
   for (uint32_t index = 0; index < grant.size(); ++index) {
     const auto& piece = grant[index];
-    uint64_t limit = 4 + uint64_t(max_tiles(piece.length)) * DescriptorSize + piece.length + 32;
+    uint64_t limit = 4 + uint64_t(max_ops(piece.length, anchored)) * DescriptorSize + piece.length + 32;
     auto header = expect_header(ch, Recipe, piece, limit);
-    auto ops = read_descriptors(ch, header, grant, index, catalog, compression);
+    auto ops = read_descriptors(ch, header, grant, index, catalog, compression, anchored);
     auto digest = reconstruct(ch, fd, basis_fd, grant, index, ops, catalog, state, result.stats);
     result.hashes.push_back(digest);
     result.stats.wire_bytes += HeaderSize + header.length;

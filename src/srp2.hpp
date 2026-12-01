@@ -14,8 +14,9 @@ struct Result {
   Stats stats;
 };
 
+// `anchored` selects content-anchored basis tiles (negotiated, Shard Rush 0.3.0+).
 Result send_batch(Channel& channel, int source_fd, const std::vector<Piece>& grant,
-                  uint8_t compression, bool use_basis);
+                  uint8_t compression, bool use_basis, bool anchored = false);
 Result receive_batch(Channel& channel, int target_fd, int basis_fd, const std::vector<Piece>& grant,
-                     uint8_t compression, bool use_basis);
+                     uint8_t compression, bool use_basis, bool anchored = false);
 }

@@ -255,6 +255,44 @@ class Srp2Tests(unittest.TestCase):
         metrics = self.assert_published(result, source, self.remote / "received")
         self.assertGreater(metrics["basis_bytes"], 5*MIB, metrics)
 
+    def test_insertion_matches_across_shard_edges_push_and_pull(self):
+        # A small insertion shifts every later shard edge relative to the
+        # basis. Tiles that cross shard edges must still match.
+        basis = self.root / "previous"
+        write_fixture(basis, 24*MIB + 579, seed=24)
+        data = basis.read_bytes()
+        source = self.remote / "new"
+        source.write_bytes(data[:MIB] + random.Random(5).randbytes(137) + data[MIB:])
+        expected = source.stat().st_size
+        with self.subTest(direction="push"):
+            pushed = self.root / "new-local"
+            pushed.write_bytes(source.read_bytes())
+            result = self.send(pushed, self.server(basis=basis), "pushed", streams=2, chunk="1MiB")
+            metrics = self.assert_published(result, pushed, self.remote / "pushed")
+            self.assertLess(metrics["literal_bytes"], 256*1024, metrics)
+            self.assertGreater(metrics["basis_bytes"], expected - 256*1024, metrics)
+        with self.subTest(direction="pull"):
+            output = self.root / "pulled"
+            result = run_cli(self.binary, ["receive", HOST, "new", "--output", str(output),
+                                           "--basis", str(basis), *self.options(self.server().port, chunk="1MiB")])
+            metrics = self.assert_published(result, source, output)
+            self.assertLess(metrics["literal_bytes"], 256*1024, metrics)
+
+    def test_scattered_small_edits_resend_little(self):
+        basis = self.root / "previous"
+        write_fixture(basis, 16*MIB, seed=16)
+        data = bytearray(basis.read_bytes())
+        edits = random.Random(16)
+        for index in range(16):
+            offset = index * MIB + 300*1024
+            data[offset:offset + 4096] = edits.randbytes(4096)
+        source = self.root / "edited"
+        source.write_bytes(bytes(data))
+        result = self.send(source, self.server(basis=basis), streams=2, chunk="4MiB")
+        metrics = self.assert_published(result, source, self.remote / "received")
+        # 64 KiB actually changed; 16 KiB-average tiles keep each edit's resend small.
+        self.assertLess(metrics["literal_bytes"], 800*1024, metrics)
+
     def test_missing_pull_basis_fails_without_publication(self):
         (self.remote / "source").write_bytes(b"hello")
         output = self.root / "received"

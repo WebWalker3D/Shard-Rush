@@ -220,7 +220,7 @@ struct Transfer {
   std::unique_ptr<Source> source;
   std::unique_ptr<Target> target;
   std::unique_ptr<Source> basis;
-  bool use_basis=false, inline_lane=false;
+  bool use_basis=false, inline_lane=false, anchored=false;
   std::atomic<uint64_t> literal_bytes{0},basis_bytes{0},repeat_bytes{0},zero_bytes{0};
   std::vector<Digest> hashes;
   std::vector<uint8_t> state; // missing, verified, assigned
@@ -566,7 +566,7 @@ void recipe_sender(Channel& ch,Transfer& t,uint32_t lane_id) {
     auto ids=parse_batch(request.payload,t.cfg.window);
     if(ids.empty()) {ch.send(LaneDone,sequence,0);return;}
     t.reserve(ids);
-    auto batch=v2::send_batch(ch,t.source->fd.get(),pieces(t.g,ids),t.cfg.compression,t.use_basis);
+    auto batch=v2::send_batch(ch,t.source->fd.get(),pieces(t.g,ids),t.cfg.compression,t.use_basis,t.anchored);
     accept_result(t,ids,batch);
     bool retire=t.manage_lanes && lane_id>=t.desired_lanes.load();
     ch.send(BatchSent,sequence,0,Bytes{uint8_t(retire)});
@@ -596,7 +596,7 @@ void recipe_receiver(Channel& ch,Transfer& t,uint32_t lane_id) {
     auto grant=std::move(pending.front());pending.pop_front();
     int basis=t.basis?t.basis->fd.get():-1;
     auto batch=v2::receive_batch(ch,t.target->file.get(),basis,pieces(t.g,grant.ids),
-                                 t.cfg.compression,t.use_basis);
+                                 t.cfg.compression,t.use_basis,t.anchored);
     accept_result(t,grant.ids,batch);
     auto sent=expect(ch,BatchSent,1,false);
     if(sent.header.id!=grant.sequence || sent.header.offset!=0 ||
@@ -808,14 +808,17 @@ int client(const std::string& command,const Options& options,const Config& origi
   opening.u32(original.initial);opening.u32(original.maximum);opening.u32(original.window);opening.u8(original.compression);
   if(sending) opening.u64(uint64_t(source->initial.st_size));
   bool single=!original.automatic && original.initial==1;
-  if(version==2) opening.u8(uint8_t((basis?1:0)|(single?2:0)));
+  // Bit 2 offers anchored basis tiles, only to a server that advertised them.
+  const bool tiles=version==2 && channel->peer_tiles();
+  if(version==2) opening.u8(uint8_t((basis?1:0)|(single?2:0)|(tiles?4:0)));
   channel->send(version==2?Open2:Open,0,0,opening.data);
   if(version==2) channel->use_v2();
   auto offer=expect(*channel,version==2?Offer2:Offer);Decoder d(offer.payload);
   auto size=d.u64(),chunk=d.u64();auto maximum=d.u32(),window=d.u32();auto compression=d.u8();
   auto session=d.bytes(16),secret=d.bytes(32);
   uint8_t flags=version==2?d.u8():0;
-  if(flags>7 || (!sending && bool(flags&1)!=bool(basis)) || (!sending && (flags&2)))
+  if(flags>15 || (!sending && bool(flags&1)!=bool(basis)) || (!sending && (flags&2)) ||
+     ((flags&8) && (!tiles || !(flags&1))))
     throw Error("invalid SRP/2 offer features");
   d.end();
   if(chunk!=original.chunk || maximum<1 || maximum>original.maximum || window<1 || window>original.window || compression>2)
@@ -828,6 +831,7 @@ int client(const std::string& command,const Options& options,const Config& origi
   t->manage_lanes=c.automatic;
   t->session=std::move(session);t->secret=std::move(secret);t->source=std::move(source);
   t->use_basis=flags&1;
+  t->anchored=flags&8;
   t->basis=std::move(basis);
   t->inline_lane=flags&4;
   if(version==2 && t->inline_lane!=(single || maximum==1 || t->g.count<=1))
@@ -895,7 +899,7 @@ struct Server {
     check_leaf(name);auto chunk=d.u64();auto initial=d.u32(),maximum=d.u32(),window=d.u32();auto compression=d.u8();
     uint64_t size=mode==1?d.u64():0;
     uint8_t flags=v2?d.u8():0;
-    if(flags>3 || (mode==1 && (flags&1)) || ((flags&2) && initial!=1))
+    if(flags>7 || (mode==1 && (flags&1)) || ((flags&2) && initial!=1))
       throw Error("invalid SRP/2 opening options");
     d.end();
     if((mode!=1 && mode!=2) || initial<1 || initial>maximum || maximum>MaxLanes || maximum<1 || window<1 || window>MaxWindow || compression>2)
@@ -912,12 +916,13 @@ struct Server {
       t->target=std::make_unique<Target>(dup(root.get()),name,t->g,v2);
     }
     t->use_basis=bool(t->basis) || bool(flags&1);
+    t->anchored=t->use_basis && (flags&4) && config.transport.advertise_v2;
     t->inline_lane=v2 && ((flags&2) || c.maximum==1 || t->g.count<=1);
     auto key=hex(t->session.data(),t->session.size());
     try {
       bool resume=t->target && t->target->has_resume();
       auto offer=offer_payload(*t);
-      if(v2) offer.u8(uint8_t(t->use_basis)|(resume?2:0)|(t->inline_lane?4:0));
+      if(v2) offer.u8(uint8_t(t->use_basis)|(resume?2:0)|(t->inline_lane?4:0)|(t->anchored?8:0));
       ch->send(v2?Offer2:Offer,0,0,offer.data);
       if(v2 && t->sender) {
         auto reply=expect(*ch,PullState2,1);
