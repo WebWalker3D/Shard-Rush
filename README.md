@@ -7,6 +7,7 @@ the receiver, even when an insertion shifts later offsets. It also recognizes
 repeated blocks and sparse regions during a first copy.
 
 [SRP/2 benchmarks with raw results](docs/SRP2-BENCHMARKS.md) ·
+[Real-network benchmarks](BENCHMARK.md) ·
 [Protocol and interoperability](docs/SRP2.md) · [Wire format](docs/SRP2-WIRE.md)
 
 Copyright (c) 2026 Blaine Bouvier · **CPAL-1.0** ·
@@ -171,7 +172,25 @@ reuse. See [HTTP behavior](docs/HTTP.md).
 
 ## Measured results
 
-A 96 MiB revision with scattered edits took **0.310 s** versus **8.089 s**
+**Over a real transatlantic internet link (US to Germany), Shard Rush pulled a
+new 256 MiB file 3.98× faster than scp and 3.75× faster than rsync**: 5.4 s
+against 21.6 s and 20.4 s, using 8 encrypted parallel streams. All 66 transfers
+in that run passed SHA-256 verification. Shard Rush paid for a fresh TLS
+handshake in each run. scp and rsync reused an already-authenticated SSH
+connection.
+
+The same run also shows where SRP/2 is behind. With the default
+`--streams auto`, the pull took 8.7 s, about 2.3× faster than rsync but 61%
+slower than fixed 8 streams. Pushes from the US were limited by that host's
+upstream; the best Shard Rush push was 1.25× faster than rsync. For small
+revisions and sparse images, rsync was 1.7–2.8× faster, because SRP/2 sends
+more basis-signature data. A 137-byte insertion sent 6.1 MB with SRP/2
+against 0.18 MB with rsync. The [real-network benchmark report](BENCHMARK.md)
+has every result, including a VPN path where every tool hit the same
+throughput ceiling on new files.
+
+In single-host lab measurements, a 96 MiB revision with scattered edits took
+**0.310 s** versus **8.089 s**
 for SRP/1 on a shared 12 MiB/s link, a **26.14×** speedup with the previous
 file already on the receiver. A fresh 1 GiB sparse image took **0.063 s**
 versus **0.834 s** on loopback, a **13.27×** speedup without a basis. Dense
@@ -184,7 +203,6 @@ The [SRP/2 benchmark report](docs/SRP2-BENCHMARKS.md) compares the published
 and durability settings. It includes dense first copies, sparse images, local
 basis files with scattered edits, and files shifted by a header insertion.
 The [SRP/1 and public HTTP measurements](docs/BENCHMARKS.md) remain available.
-
 ## Tune for your path
 
 The defaults are starting values. Measure complete transfer time on the
