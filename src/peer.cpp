@@ -270,12 +270,19 @@ struct Transfer {
   // advances a whole shard at a time and makes one-second samples noisy.
   static Progress socket_progress(int fd) {
     if(fd<0) return {};  // QUIC lanes: progress falls back to verified bytes.
-    struct tcp_info info{};
-    socklen_t length=sizeof(info);
-    if(getsockopt(fd,IPPROTO_TCP,TCP_INFO,&info,&length)<0 ||
-       length<offsetof(struct tcp_info,tcpi_bytes_received)+sizeof(info.tcpi_bytes_received))
-      return {};
-    return {info.tcpi_bytes_acked+info.tcpi_bytes_received,info.tcpi_rtt/1e6};
+    // Read the kernel's struct tcp_info by its fixed ABI offsets: older C
+    // library headers (glibc 2.39) omit the byte counters. Kernels too old to
+    // report them return a shorter struct, and progress falls back to
+    // verified bytes.
+    constexpr size_t RttOffset=68,AckedOffset=120,ReceivedOffset=128;
+    std::array<uint8_t,232> info{};
+    socklen_t length=info.size();
+    if(getsockopt(fd,IPPROTO_TCP,TCP_INFO,info.data(),&length)<0 || length<ReceivedOffset+8) return {};
+    uint32_t rtt;uint64_t acked,received;
+    std::memcpy(&rtt,info.data()+RttOffset,4);
+    std::memcpy(&acked,info.data()+AckedOffset,8);
+    std::memcpy(&received,info.data()+ReceivedOffset,8);
+    return {acked+received,rtt/1e6};
   }
   Progress transport_progress() {
     std::lock_guard<std::mutex> l(mutex);
