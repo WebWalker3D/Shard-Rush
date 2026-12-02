@@ -169,7 +169,7 @@ capacity, and the volume difference cost little time.
 - **Caveats.** Page cache was not controlled. Both paths carried other
   traffic. The internet client was a shared, busy cloud host. The executables
   were built from commit `c97ba60` (0.2.0) and `5daafeb` (0.1.0). The 0.3.0
-  run used commit `80f8ce7` built on Ubuntu 24.04 with OpenSSL 3.5.4 and
+  run used commit `d93bb07` built on Ubuntu 24.04 with OpenSSL 3.5.4 and
   libcurl linked statically, so both hosts ran the same QUIC-capable binary.
 
 ## Failures
