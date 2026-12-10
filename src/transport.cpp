@@ -286,14 +286,14 @@ double Channel::io_deadline() const {
 void Channel::wait_io(short events,double deadline){
   for(;;){
     double remaining=deadline-monotonic_seconds();
-    if(remaining<=0)throw Error("connection operation timed out");
+    if(remaining<=0)throw NetworkError("connection operation timed out");
     pollfd p{fd_.get(),events,0};
     int milliseconds=static_cast<int>(std::min(remaining*1000+1,double(INT_MAX)));
     int result=::poll(&p,1,milliseconds);
     if(result<0&&errno==EINTR)continue;
-    if(result<0)throw Error(errno_text("poll channel"));
-    if(!result)throw Error("connection operation timed out");
-    if(p.revents&POLLNVAL)throw Error("channel was closed");
+    if(result<0)throw NetworkError(errno_text("poll channel"));
+    if(!result)throw NetworkError("connection operation timed out");
+    if(p.revents&POLLNVAL)throw NetworkError("channel was closed");
     return;
   }
 }
@@ -350,13 +350,17 @@ void Channel::write(const void* data,size_t n){
       ERR_clear_error();int r=SSL_write(ssl_,p,static_cast<int>(std::min<size_t>(n,INT_MAX)));
       if(r<=0){int error=SSL_get_error(ssl_,r);
         if(error==SSL_ERROR_WANT_READ||error==SSL_ERROR_WANT_WRITE){wait_io(error==SSL_ERROR_WANT_READ?POLLIN:POLLOUT,deadline);continue;}
+        const auto reason=ERR_GET_REASON(ERR_peek_last_error());
+        if(error==SSL_ERROR_SYSCALL || error==SSL_ERROR_ZERO_RETURN ||
+           (error==SSL_ERROR_SSL && reason==SSL_R_UNEXPECTED_EOF_WHILE_READING))
+          throw NetworkError(ssl_error("TLS write"));
         throw Error(ssl_error("TLS write"));
       }k=r;
     }else{
       k=::send(fd_.get(),p,n,MSG_NOSIGNAL);
       if(k<0&&errno==EINTR)continue;
       if(k<0&&(errno==EAGAIN||errno==EWOULDBLOCK)){wait_io(POLLOUT,deadline);continue;}
-      if(k<=0)throw Error(errno_text("socket write"));
+      if(k<=0)throw NetworkError(errno_text("socket write"));
     }
     p+=k;n-=k;deadline=io_deadline();
   }
@@ -366,7 +370,7 @@ void Channel::read(void* data,size_t n){
   if(quic_conn_){
     while(n){size_t k=0;ERR_clear_error();
       if(!SSL_read_ex(ssl_,p,n,&k)){
-        if(SSL_get_error(ssl_,0)==SSL_ERROR_ZERO_RETURN)throw Error("connection closed before frame completed");
+        if(SSL_get_error(ssl_,0)==SSL_ERROR_ZERO_RETURN)throw NetworkError("connection closed before frame completed");
         throw Error(ssl_error("QUIC read"));
       }
       p+=k;n-=k;}
@@ -378,14 +382,18 @@ void Channel::read(void* data,size_t n){
       ERR_clear_error();int r=SSL_read(ssl_,p,static_cast<int>(std::min<size_t>(n,INT_MAX)));
       if(r<=0){int error=SSL_get_error(ssl_,r);
         if(error==SSL_ERROR_WANT_READ||error==SSL_ERROR_WANT_WRITE){wait_io(error==SSL_ERROR_WANT_READ?POLLIN:POLLOUT,deadline);continue;}
+        const auto reason=ERR_GET_REASON(ERR_peek_last_error());
+        if(error==SSL_ERROR_SYSCALL || error==SSL_ERROR_ZERO_RETURN ||
+           (error==SSL_ERROR_SSL && reason==SSL_R_UNEXPECTED_EOF_WHILE_READING))
+          throw NetworkError(ssl_error("TLS read"));
         throw Error(ssl_error("TLS read"));
       }k=r;
     }else{
       k=::recv(fd_.get(),p,n,0);
       if(k<0&&errno==EINTR)continue;
       if(k<0&&(errno==EAGAIN||errno==EWOULDBLOCK)){wait_io(POLLIN,deadline);continue;}
-      if(k<0)throw Error(errno_text("socket read"));
-      if(!k)throw Error("connection closed before frame completed");
+      if(k<0)throw NetworkError(errno_text("socket read"));
+      if(!k)throw NetworkError("connection closed before frame completed");
     }
     p+=k;n-=k;deadline=io_deadline();
   }

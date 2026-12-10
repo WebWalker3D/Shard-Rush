@@ -18,6 +18,8 @@ using Bytes = std::vector<uint8_t>;
 using Digest = std::array<uint8_t,32>;
 constexpr uint64_t MaxFrame = 64ULL * 1024 * 1024 + 1024;
 struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
+// Transport failures only; authentication, malformed frames, disk and digest errors remain fatal.
+struct NetworkError : Error { using Error::Error; };
 struct Options {
   std::map<std::string,std::string> values;
   Args positional;
@@ -122,6 +124,7 @@ public:
   int fd() const {return fd_.get();}
   bool encrypted() const {return ssl_!=nullptr;}
   void use_v2() {version_=2;}
+  void use_v3() {version_=3;}
   void set_peer_v2(bool value) {peer_v2_=value;}
   bool peer_v2() const {return peer_v2_;}
   void set_peer_tiles(bool value) {peer_tiles_=value;}

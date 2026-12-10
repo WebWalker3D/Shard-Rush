@@ -14,6 +14,8 @@ struct Result {
   std::vector<Digest> hashes;
   Stats stats;
 };
+// Optional SRP/3 callback: source hashes before send; receiver hashes after verified writes.
+using PieceCallback = std::function<void(uint64_t,const Digest&,const Stats&)>;
 
 // Transfer-wide state for content-anchored basis tiles (negotiated, Shard Rush
 // 0.3.0+), shared by every lane. A null pointer selects the 0.2.0 basis format.
@@ -27,7 +29,7 @@ uint64_t advertise(Channel& channel, int basis_fd, const std::vector<Piece>& gra
                    uint32_t lane, uint64_t frontier);
 
 Result send_batch(Channel& channel, int source_fd, const std::vector<Piece>& grant,
-                  uint8_t compression, bool use_basis, Anchors* anchors = nullptr);
+                  uint8_t compression, bool use_basis, Anchors* anchors = nullptr, PieceCallback on_piece = {});
 Result receive_batch(Channel& channel, int target_fd, int basis_fd, const std::vector<Piece>& grant,
-                     uint8_t compression, bool use_basis, Anchors* anchors = nullptr);
+                     uint8_t compression, bool use_basis, Anchors* anchors = nullptr, PieceCallback on_piece = {});
 }
