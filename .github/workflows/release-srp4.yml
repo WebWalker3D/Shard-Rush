@@ -1,0 +1,68 @@
+name: Publish Shard Rush v0.5.0 (SRP/4)
+on:
+  push:
+    branches:
+      - release/srp4-v0.5.0
+    paths:
+      - '.github/workflows/release-srp4.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-shardrush-v0.5.0
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'WebWalker3D/Shard-Rush' && github.ref == 'refs/heads/release/srp4-v0.5.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_REPO: WebWalker3D/Shard-Rush
+      RELEASE_TARGET: d23a33863cab588e499d55cd8fd9652321daba4f
+      QUALIFIED_RUN: '48574632156'
+      EXPECTED_ARCHIVE_SHA: 05c2884635c25c980ca956c46920f2539ccdb502f1a05b2e8d2fb960a8c62014
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch the qualified main build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$QUALIFIED_RUN" |
+            jq -e --arg sha "$RELEASE_TARGET" '.head_sha == $sha and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"'
+          gh api "repos/$GH_REPO/actions/runs/$QUALIFIED_RUN/jobs" |
+            jq -e 'any(.jobs[]; .name == "linux" and .conclusion == "success") and any(.jobs[]; .name == "Verified model consumers (CPU)" and .conclusion == "success")'
+          gh api "repos/$GH_REPO/actions/runs/$QUALIFIED_RUN/artifacts" |
+            jq -e 'any(.artifacts[]; .name == "shardrush-linux-amd64" and .id == 16419452363 and .expired == false)'
+          mkdir -p dist
+          gh run download "$QUALIFIED_RUN" --repo "$GH_REPO" --name shardrush-linux-amd64 --dir dist
+          cd dist
+          test -f shardrush-0.5.0-linux-x86_64.tar.gz
+          test -f SHA256SUMS
+          printf '%s  %s\n' "$EXPECTED_ARCHIVE_SHA" shardrush-0.5.0-linux-x86_64.tar.gz | sha256sum -c -
+          sha256sum -c SHA256SUMS
+      - name: Publish versioned release without replacing any tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view v0.5.0 --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo 'v0.5.0 already exists; refusing to replace it'
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/git/matching-refs/tags/v0.5.0" |
+            jq -e 'all(.[]; .ref != "refs/tags/v0.5.0")'
+          gh release create v0.5.0 \
+            dist/shardrush-0.5.0-linux-x86_64.tar.gz dist/SHA256SUMS \
+            --repo "$GH_REPO" --target "$RELEASE_TARGET" \
+            --title 'Shard Rush 0.5.0 — SRP/4 + KAIRO/1' \
+            --notes-file docs/releases/v0.5.0.md --latest
+          gh api "repos/$GH_REPO/git/ref/tags/v0.5.0" |
+            jq -e --arg sha "$RELEASE_TARGET" '.object.type == "commit" and .object.sha == $sha'
+          gh api "repos/$GH_REPO/releases/tags/v0.5.0" |
+            jq -e '.draft == false and .prerelease == false and ([.assets[].name] | sort) == ["SHA256SUMS","shardrush-0.5.0-linux-x86_64.tar.gz"]'
