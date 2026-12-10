@@ -253,6 +253,7 @@ Channel::Channel(int fd,SSL_CTX* ctx,SSL* connection,SSL* stream):fd_(fd),ctx_(c
   fast_=fast_selected(connection);
 }
 Channel::~Channel(){
+#ifdef SR_QUIC
   if(quic_conn_){
     SSL* stream=ssl_!=quic_conn_?ssl_:nullptr;
     SSL* connection=quic_conn_;SSL_CTX* ctx=ctx_;int fd=fd_.release();
@@ -275,6 +276,7 @@ Channel::~Channel(){
     });
     return;
   }
+#endif
   if(ssl_)SSL_free(ssl_);
   if(ctx_)SSL_CTX_free(ctx_);
 }
@@ -461,7 +463,9 @@ void Channel::send(uint8_t type,uint64_t id,uint64_t offset,const Bytes& payload
 }
 Frame Channel::receive(uint64_t limit){Frame f;f.header=receive_header(limit);f.payload=receive_payload(f.header,limit);if(f.header.type==4)throw Error("peer: "+std::string(f.payload.begin(),f.payload.end()));return f;}
 void Channel::shutdown(){
+#ifdef SR_QUIC
   if(quic_conn_){SSL_shutdown_ex(quic_conn_,SSL_SHUTDOWN_FLAG_RAPID|SSL_SHUTDOWN_FLAG_NO_BLOCK,nullptr,0);return;}
+#endif
   ::shutdown(fd_.get(),SHUT_RDWR);
 }
 void send_error(Channel& c,const std::string& msg){std::string m=msg.substr(0,4096);c.send(4,0,0,Bytes(m.begin(),m.end()));}
@@ -488,13 +492,13 @@ std::unique_ptr<Channel> connect_tcp(const std::string& host,uint16_t port,const
     authenticate(*c,o,false);c->set_deadline(0);return c;
   }throw Error(errno_text("connect to "+host+":"+service));
 }
+#ifdef SR_QUIC
 void udp_buffers(int fd){
   // Large bursts at long-path window sizes; the kernel caps this at rmem_max.
   int size=8<<20;
   setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size));
   setsockopt(fd,SOL_SOCKET,SO_SNDBUF,&size,sizeof(size));
 }
-#ifdef SR_QUIC
 std::unique_ptr<Channel> connect_quic(const std::string& host,uint16_t port,const TransportOptions& o,const std::atomic<bool>& cancel){
   addrinfo hints{};hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_DGRAM;addrinfo* raw=nullptr;std::string service=std::to_string(port);
   int r=getaddrinfo(host.c_str(),service.c_str(),&hints,&raw);if(r)throw Error(std::string("host lookup: ")+gai_strerror(r));
