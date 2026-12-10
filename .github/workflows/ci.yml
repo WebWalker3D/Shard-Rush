@@ -65,6 +65,6 @@ jobs:
           path: |
             consumer-qualification.json
             ${{ runner.temp }}/llama-qualification/dependency-receipt.json
-            ${{ runner.temp }}/consumer-qualification/*.json
-            ${{ runner.temp }}/consumer-qualification/*.log
-            ${{ runner.temp }}/consumer-qualification/*.bin
+            ${{ runner.temp }}/consumer-qualification/**/*.json
+            ${{ runner.temp }}/consumer-qualification/**/*.log
+            ${{ runner.temp }}/consumer-qualification/**/*.bin

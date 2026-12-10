@@ -3,6 +3,9 @@
 
 Actual peer/KAIRO and pretrained inference are separate integration tests.
 """
+import array
+import fcntl
+import io
 import os
 from pathlib import Path
 import signal
@@ -11,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 
@@ -35,21 +39,33 @@ class StreamTests(unittest.TestCase):
         self.log = Path(self.tmp.name) / "source.log"
         self.proc = None
 
-    def tearDown(self):
-        if self.proc is not None:
-            if self.proc.poll() is None:
-                self.proc.terminate()
+    def finish_process(self):
+        proc, self.proc = self.proc, None
+        if proc is not None:
             try:
-                self.proc.communicate(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.communicate()
-        self.tmp.cleanup()
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate(timeout=3)
+            finally:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
 
-    def start(self, delay=0, bad=-1, path=None):
+    def tearDown(self):
+        try:
+            self.finish_process()
+        finally:
+            self.tmp.cleanup()
+
+    def start(self, delay=0, bad=-1, path=None, blocks=12):
+        self.finish_process()
         path = path or self.path
         self.proc = subprocess.Popen([str(ROOT / "build/test_stream_source"),
-                                      str(path), str(self.log), str(delay), str(bad)],
+                                      str(path), str(self.log), str(delay), str(bad), str(blocks)],
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         limit = time.monotonic() + 4
         while time.monotonic() < limit:
@@ -74,7 +90,7 @@ class StreamTests(unittest.TestCase):
                 self.assertEqual(reader.read(30), expected(info["size"] - 9, 9))
                 self.assertEqual(reader.read(1), b"")
                 self.assertEqual(reader.tell(), info["size"])
-                with self.assertRaises((OSError, ValueError)):
+                with self.assertRaises(io.UnsupportedOperation):
                     reader.write(b"x")
             self.assertEqual(client.info(), info)
             stats = client.stats()
@@ -161,6 +177,48 @@ class StreamTests(unittest.TestCase):
         self.proc.wait(timeout=2)
         self.assertLess(time.monotonic() - begin, 1.5)
         client.close()
+
+    def test_close_bounds_backpressured_response_despite_continued_progress(self):
+        client = self.start(blocks=128)
+        self.addCleanup(client.close)
+        payload_size = 8 * 1024 * 1024
+        client._socket.sendall(struct.pack("!4sHBBQQQII", b"SRB1", 1, 2, 0, 1,
+                                           0, payload_size, 0, 0))
+        reply = struct.unpack("!4sHBBQQQII", client._receive_exact(40))
+        self.assertEqual(reply[2:5], (2, 0, 1))
+        self.assertEqual(reply[7], payload_size)
+        # The response exists and has filled the socket before CLOSE arrives.
+        # Observe the actual Linux receive queue instead of assuming its capacity.
+        queued = array.array("i", [0])
+        time.sleep(.1)
+        fcntl.ioctl(client._socket.fileno(), termios.FIONREAD, queued, True)
+        initially_queued = queued[0]
+        self.assertGreater(initially_queued, 0)
+        self.assertLess(initially_queued, payload_size)
+        time.sleep(.05)
+        fcntl.ioctl(client._socket.fileno(), termios.FIONREAD, queued, True)
+        self.assertEqual(queued[0], initially_queued, "response was not yet backpressured")
+
+        begin = time.monotonic()
+        client._socket.sendall(struct.pack("!4sHBBQQQII", b"SRB1", 1, 6, 0, 2, 0, 0, 0, 0))
+        client._socket.settimeout(.1)
+        drained = 0
+        while self.proc.poll() is None and time.monotonic() - begin < 3:
+            try:
+                piece = client._socket.recv(65536)
+            except socket.timeout:
+                piece = b""
+            drained += len(piece)
+            time.sleep(.05)
+        elapsed = time.monotonic() - begin
+        # More bytes than were queued require fresh successful server writes.
+        # At this drain rate the 8 MiB response remains incomplete at the bound.
+        self.assertGreater(drained, initially_queued + 65536)
+        self.assertLess(drained, payload_size)
+        self.assertIsNotNone(self.proc.poll(), "close deadline was extended by write progress")
+        self.assertEqual(self.proc.returncode, 0)
+        self.assertLess(elapsed, 3, "two-second absolute bound plus scheduling allowance exceeded")
+        self.assertFalse(self.path.exists())
 
     def test_pending_prefetch_capacity_rejects_whole_request(self):
         client = self.start(delay=50)

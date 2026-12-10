@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: CPAL-1.0
 """In-process client wire tests; these do not qualify the real Unix bridge."""
 from pathlib import Path
+import io
 import struct
 import sys
 import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk/python"))
-from shardrush_stream import StreamClient, ProtocolError, SourceError, MAX_READ
+from shardrush_stream import StreamClient, StreamError, ProtocolError, SourceError, MAX_READ
 
 HEADER = struct.Struct("!4sHBBQQQII")
 
@@ -54,6 +55,21 @@ def client(peer):
 
 
 class SDKTests(unittest.TestCase):
+    def test_readonly_file_view_rejects_writes_with_supported_io_error(self):
+        peer = WirePeer()
+        with client(peer) as stream:
+            with stream.open() as reader:
+                self.assertFalse(reader.writable())
+                before = len(peer.calls)
+                with self.assertRaises(io.UnsupportedOperation):
+                    reader.write(b"x")
+                with self.assertRaises(io.UnsupportedOperation):
+                    reader.writelines([b"x"])
+                self.assertEqual(len(peer.calls), before)
+                self.assertEqual(reader.read(1), b"x")
+            with self.assertRaises(ValueError):
+                reader.write(b"x")
+
     def test_fragmentation_and_large_read_split(self):
         peer = WirePeer()
         with client(peer) as stream:
@@ -88,6 +104,14 @@ class SDKTests(unittest.TestCase):
         peer = WirePeer(fail)
         with self.assertRaises(SourceError):
             client(peer)._request(2, 0, 3)
+        self.assertTrue(peer.closed)
+
+    def test_truncated_read_fails_closed_without_returning_partial_bytes(self):
+        peer = WirePeer(lambda fields, payload: (fields, payload[:-1]))
+        stream = client(peer)
+        with self.assertRaises(StreamError):
+            stream._request(2, 0, 3)
+        self.assertTrue(stream._closed)
         self.assertTrue(peer.closed)
 
     def test_repeated_info_is_immutable(self):

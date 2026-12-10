@@ -158,8 +158,15 @@ void walk_check(int directory, const std::string& prefix, const Manifest& manife
                     st.st_mtim.tv_sec != time.tv_sec || st.st_mtim.tv_nsec != time.tv_nsec)
                     throw Error("KAIRO staged file metadata mismatch");
             }
-        } else if (!S_ISLNK(st.st_mode) || read_link(directory, leaf) != entry.target)
-            throw Error("KAIRO staging symlink mismatch");
+        } else {
+            if (!S_ISLNK(st.st_mode) || read_link(directory, leaf) != entry.target)
+                throw Error("KAIRO staging symlink mismatch");
+            if (final) {
+                const auto time = timestamp(entry.mtime_ns);
+                if (st.st_mtim.tv_sec != time.tv_sec || st.st_mtim.tv_nsec != time.tv_nsec)
+                    throw Error("KAIRO staged symlink mtime mismatch");
+            }
+        }
         errno = 0;
     }
     if (errno) throw Error("cannot enumerate KAIRO staging tree");

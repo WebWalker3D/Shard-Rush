@@ -197,35 +197,61 @@ std::set<size_t> select_closure(const Manifest& m, const std::string& selected) 
     if (selected.empty()) { for (size_t i = 0; i < m.entries.size(); ++i) included.insert(i); return included; }
     auto initial = m.paths.find(selected);
     if (initial == m.paths.end()) throw Error("selected KAIRO path does not exist");
-    std::deque<size_t> pending;
-    std::set<size_t> queued;
+    // A link needed to traverse a path is structural. Its directory target
+    // must exist, but its siblings were not requested. An explicitly selected
+    // link/directory (or a final directory target) can expand its subtree.
+    std::deque<std::pair<size_t, uint8_t>> pending;
+    std::vector<uint8_t> level(m.entries.size(), 0);
     auto add = [&](size_t i, bool expand) {
         included.insert(i);
-        if ((expand || m.entries[i].kind == "symlink") && queued.insert(i).second) pending.push_back(i);
+        const uint8_t requested = expand ? 2 : 1;
+        if ((expand || m.entries[i].kind == "symlink") && level[i] < requested) {
+            level[i] = requested;
+            pending.emplace_back(i, requested);
+        }
     };
     add(initial->second, true);
     Resolver resolver(m);
     size_t work = 0;
+    bool root_expanded = false;
+    auto charge = [&] { if (++work > 16 * MaxItems) throw Error("KAIRO selection work limit exceeded"); };
+    auto parents = [&](const std::string& path) {
+        auto parent = parent_path(path);
+        while (parent != ".") { charge(); add(m.paths.at(parent), false); parent = parent_path(parent); }
+    };
     while (!pending.empty()) {
-        if (++work > 16 * MaxItems) throw Error("KAIRO selection work limit exceeded");
-        size_t i = pending.front(); pending.pop_front();
+        charge();
+        const auto job = pending.front(); pending.pop_front();
+        const size_t i = job.first;
+        if (level[i] != job.second) continue; // A stronger inclusion superseded this job.
+        const bool expand = job.second == 2;
         const auto& e = m.entries[i];
-        auto parent = parent_path(e.path);
-        while (parent != ".") { add(m.paths.at(parent), false); parent = parent_path(parent); }
+        parents(e.path);
         if (e.kind == "dir") {
+            if (root_expanded) continue;
             auto it = m.paths.upper_bound(e.path);
             const auto prefix = e.path + "/";
             while (it != m.paths.end() && it->first.compare(0, prefix.size(), prefix) == 0) {
-                if (++work > 16 * MaxItems) throw Error("KAIRO selection work limit exceeded");
-                add(it->second, false); ++it;
+                charge();
+                // Descendant directories/files are already covered by this
+                // scan; descendant links are part of the selected artifact.
+                add(it->second, m.entries[it->second].kind == "symlink"); ++it;
             }
         } else if (e.kind == "symlink") {
             const auto target = resolver.resolve(parent_path(e.path) + "/" + e.target, [&](size_t n) { add(n, false); });
-            if (target == ".") { for (size_t n = 0; n < m.entries.size(); ++n) add(n, false); }
-            else {
+            if (target == ".") {
+                if (expand && !root_expanded) {
+                    root_expanded = true;
+                    for (size_t n = 0; n < m.entries.size(); ++n) {
+                        charge();
+                        add(n, m.entries[n].kind == "symlink");
+                    }
+                }
+            } else {
                 auto found = m.paths.find(target);
                 if (found == m.paths.end()) throw Error("selected KAIRO symlink has a dangling target");
-                add(found->second, true);
+                add(found->second, expand);
+                parents(target);
             }
         }
     }

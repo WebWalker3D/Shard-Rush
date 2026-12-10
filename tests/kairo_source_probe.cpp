@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: CPAL-1.0
 #include "kairo.hpp"
+#include "kairo_internal.hpp"
 #include <iostream>
 
 int main(int argc, char** argv) {
     try {
         if (argc != 6) return 2;
+        if (std::string(argv[5]) == "closure") {
+            auto manifest = sr::kairo::parse_manifest(sr::kairo::read_local(argv[3], sr::kairo::MaxManifest, "manifest"), argv[2]);
+            auto selected = sr::kairo::select_closure(manifest, argv[4]);
+            std::cout << "{\"entries\":" << selected.size() << "}\n";
+            return 0;
+        }
         sr::Options options;
         options.values = {{"base-url", argv[1]}, {"manifest-sha256", argv[2]}, {"manifest", argv[3]}, {"timeout", "2"}};
         if (std::string(argv[4]) != "-") options.values["entry"] = argv[4];

@@ -23,7 +23,7 @@ class KairoTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.fx = fixture(self.root)
 
-    def command(self, verb, *extra, base="http://127.0.0.1:1", ok=True, ticket=None, local=True):
+    def command(self, verb, *extra, base="http://127.0.0.1:1", ok=True, ticket=None, local=True, env=None):
         args = [BINARY, "kairo", verb, "--manifest-sha256", self.fx["pin"],
                 "--timeout", "2", "--json"]
         if ticket:
@@ -33,7 +33,7 @@ class KairoTests(unittest.TestCase):
         if local:
             args += ["--manifest", str(self.fx["path"])]
         args += list(map(str, extra))
-        result = subprocess.run(args, capture_output=True, text=True, timeout=20)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=20, env=env)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -165,6 +165,93 @@ class KairoTests(unittest.TestCase):
         exclusive = [p for p in self.fx["manifest"]["packs"] if p["offset"] >= sibling_start]
         self.assertTrue(exclusive)
         self.assertTrue(all(f"/packs/{p['sha256']}.pack" not in requested for p in exclusive))
+
+    def test_intermediate_directory_link_does_not_select_sibling_pack(self):
+        directory = copy.deepcopy(self.fx["manifest"]["entries"][1])
+        file = copy.deepcopy(self.fx["manifest"]["entries"][2])
+        sibling = dict(file, path="d/unrelated.bin")
+        alias = dict(self.fx["manifest"]["entries"][-1], path="alias", target="d")
+        pick = dict(alias, path="pick", target="alias/cross.bin")
+        self.fx["manifest"]["entries"] = [alias, directory, file, sibling, pick]
+        self.fx["files"] = {"d/cross.bin": b"A" * PACK, "d/unrelated.bin": b"B" * PACK}
+        repack(self.fx)
+        unrelated_pack = self.fx["manifest"]["packs"][1]["sha256"]
+        for label, alias_target, pick_target in [("directory", "d", "alias/cross.bin"),
+                                                ("root", ".", "alias/d/cross.bin")]:
+            alias["target"], pick["target"] = alias_target, pick_target
+            commit_manifest(self.fx)
+            with self.subTest(intermediate=label), serving(self.fx["objects"]) as (server, base):
+                destination = self.root / ("selected-through-" + label)
+                self.command("pull", "--dest", destination, "--select", "pick", base=base)
+                self.assertEqual((destination / "pick").read_bytes(), self.fx["files"]["d/cross.bin"])
+                self.assertEqual({str(p.relative_to(destination)) for p in destination.rglob("*")},
+                                 {"alias", "d", "d/cross.bin", "pick", ".kairo-receipt.json"})
+                self.assertNotIn(f"/packs/{unrelated_pack}.pack", {path for path, *_ in server.requests})
+                # Explicit directory selections retain their complete contents.
+                explicit = self.root / ("explicit-" + label)
+                self.command("pull", "--dest", explicit, "--select", "alias", base=base)
+                self.assertEqual((explicit / "d/unrelated.bin").read_bytes(), self.fx["files"]["d/unrelated.bin"])
+        # A directory reached at the end of a link chain also expands fully.
+        alias["target"], pick["target"] = "d", "alias"
+        commit_manifest(self.fx)
+        with serving(self.fx["objects"]) as (_, base):
+            final_directory = self.root / "final-directory-target"
+            self.command("pull", "--dest", final_directory, "--select", "pick", base=base)
+            self.assertEqual((final_directory / "pick/unrelated.bin").read_bytes(), self.fx["files"]["d/unrelated.bin"])
+
+    def test_root_target_links_expand_manifest_once(self):
+        template = self.fx["manifest"]["entries"][-1]
+        count = 40000
+        self.fx["manifest"]["entries"] = [dict(template, path=f"root-{index:05d}", target=".") for index in range(count)]
+        self.fx["files"] = {}
+        repack(self.fx)
+        executable = Path(BINARY).parent / "kairo_source_probe"
+        # This exercises closure only, without 40,000 filesystem publications.
+        # A single expansion is small; the original N squared traversal cannot
+        # complete its 1.6 billion set lookups within this generous time bound.
+        result = subprocess.run([str(executable), "http://127.0.0.1:1", self.fx["pin"], str(self.fx["path"]),
+                                 "root-00000", "closure"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["entries"], count)
+
+    def test_ignored_or_rounded_symlink_mtime_cannot_publish(self):
+        empty = copy.deepcopy(self.fx["manifest"]["entries"][3])
+        link = dict(self.fx["manifest"]["entries"][-1], target="empty")
+        self.fx["manifest"]["entries"] = [empty, link]
+        self.fx["files"] = {"empty": b""}
+        repack(self.fx)
+        source = self.root / "link_mtime_fault.c"
+        library = self.root / "link_mtime_fault.so"
+        source.write_text(r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+int utimensat(int fd, const char *name, const struct timespec times[2], int flags) {
+    static int (*real_utimensat)(int, const char *, const struct timespec *, int);
+    if (!real_utimensat) real_utimensat = dlsym(RTLD_NEXT, "utimensat");
+    const char *mode = getenv("KAIRO_TEST_LINK_MTIME");
+    if (mode && (flags & AT_SYMLINK_NOFOLLOW)) {
+        if (strcmp(mode, "ignore") == 0) return 0;
+        struct timespec rounded[2] = {times[0], times[1]};
+        rounded[0].tv_nsec = rounded[1].tv_nsec = 0;
+        return real_utimensat(fd, name, rounded, flags);
+    }
+    return real_utimensat(fd, name, times, flags);
+}
+''')
+        compiled = subprocess.run([os.environ.get("CC", "cc"), "-shared", "-fPIC", str(source), "-ldl", "-o", str(library)],
+                                  capture_output=True, text=True, timeout=15)
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        for mode in ["ignore", "round"]:
+            with self.subTest(mode=mode):
+                environment = dict(os.environ, LD_PRELOAD=str(library), KAIRO_TEST_LINK_MTIME=mode)
+                destination = self.root / ("bad-link-mtime-" + mode)
+                result = self.command("pull", "--dest", destination, "--select", "link-chain", ok=False, env=environment)
+                self.assertIn("symlink", result.stderr)
+                self.assertFalse(destination.exists())
 
     def test_exact_pin_checked_before_json(self):
         self.fx["path"].write_bytes(b"\xffnot-json secret-token")

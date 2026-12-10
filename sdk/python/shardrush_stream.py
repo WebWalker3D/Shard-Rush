@@ -217,6 +217,10 @@ class StreamReader(io.RawIOBase):
     def writable(self):
         return False
 
+    def write(self, buffer):
+        self._checkClosed()
+        raise io.UnsupportedOperation("verified stream is read-only")
+
     def tell(self):
         self._checkClosed()
         return self._position

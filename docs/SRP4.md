@@ -421,10 +421,17 @@ it is an explicit foreground operation, not background prefetch. Cancellation
 does not assert completion. An idle normal `close` gives the worker 1.5 seconds
 to destroy its source and send the carrier's clean close, then terminates it if
 necessary. A close during active I/O, EOF or signal aborts the worker promptly.
+A close request also starts an absolute two-second termination deadline covering
+source destruction and the flushing of both an earlier response and the close
+acknowledgement. Fatal terminal errors use the same two-second flush bound. Neither
+successful write progress nor completion of the source close extends this deadline.
+At expiry the connection closes and the owned socket is removed, even if this leaves
+an earlier response or the close acknowledgement incomplete. The read API therefore
+reports a disconnected/incomplete response rather than exposing a partial read.
 A background source error is returned on the next command (with at most five
 seconds of grace for that command); no unsolicited data frame is sent.
 The owner polls at most every 50 ms, bounds partial
-handshakes/headers and blocked response writes to five seconds, and reaps its
+handshakes/headers and nonterminal idle response writes to five seconds, and reaps its
 worker. No process or thread is detached. Resident bridge response payload is
 bounded to one 8 MiB frame in addition to source API/cache limits. Queued requests
 contain headers only. A verified response stays owned until transmission ends.

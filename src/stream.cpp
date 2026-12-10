@@ -21,6 +21,7 @@ namespace sr {
 namespace {
 constexpr size_t MaxRead = 8 * 1024 * 1024, MaxInfo = 24 + 8192;
 constexpr size_t MaxPending = 32, MaxProbes = 256;
+constexpr double SourceCloseGrace = 1.5, TerminalGrace = 2.0;
 constexpr std::array<uint8_t,8> Hello{{'S','R','B','1',0,1,0,0}};
 enum Op : uint8_t { Info=1, Read=2, Prefetch=3, Stats=4, Complete=5, Close=6 };
 struct Command { uint8_t op=0, status=0; uint64_t id=0, offset=0, length=0; uint32_t payload=0; };
@@ -42,8 +43,10 @@ struct Response {
     Bytes head, payload; size_t position=0; double progress=monotonic_seconds();
     Response(Command c, Bytes p={}):head(header(c,p.size())),payload(std::move(p)){}
     explicit Response(Bytes raw):head(std::move(raw)){}
-    bool send_to(int fd) {
+    bool send_to(int fd,double deadline) {
         while(position < head.size()+payload.size()) {
+            // Continuous small successful writes must not bypass terminal expiry.
+            if(deadline && monotonic_seconds()>=deadline)return false;
             const bool h=position<head.size();
             const uint8_t* ptr=h?head.data()+position:payload.data()+position-head.size();
             size_t size=h?head.size()-position:head.size()+payload.size()-position;
@@ -208,13 +211,17 @@ int run_stream_bridge(const std::string& path,
     child_end.reset();worker.channel=std::move(parent_end);
     if(::fcntl(worker.channel.get(),F_SETFL,O_NONBLOCK))throw Error("cannot configure source worker channel");
     Fd client;bool handshake=false,ready=false,busy=false,poisoned=false,completed=false,terminating=false;
-    bool closing_gracefully=false;double close_deadline=0;
+    bool closing_gracefully=false;double close_deadline=0,terminal_deadline=0;
     int result=0;uint64_t last_id=0,demand_reads=0,prefetch_completed=0;
     uint64_t size=0,block=0;Bytes info_payload;std::deque<Command> demand;
     std::deque<uint64_t> probes;std::set<uint64_t> pending_probes;
     Command active;Incoming incoming;std::optional<Response> output,terminal;
     std::array<uint8_t,40> input{};size_t input_used=0;double input_started=0,failed_at=0,accepted_at=0;
+    auto arm_terminal_deadline=[&]() {
+        if(!terminal_deadline)terminal_deadline=monotonic_seconds()+TerminalGrace;
+    };
     auto terminate=[&](Response response,int status) {
+        arm_terminal_deadline();
         worker.stop();busy=false;demand.clear();probes.clear();pending_probes.clear();
         if(output)terminal.emplace(std::move(response));else output.emplace(std::move(response));
         terminating=true;result=status;
@@ -226,10 +233,13 @@ int run_stream_bridge(const std::string& path,
     };
     for(;;) {
         if(interrupted)return 0;
+        // Covers source destruction and every earlier/terminal response together.
+        // The source close acknowledgement and write progress never reset it.
+        if(terminal_deadline && monotonic_seconds()>=terminal_deadline)return result;
         if(closing_gracefully&&monotonic_seconds()>close_deadline) {
             closing_gracefully=false;terminate(Response(active),0);
         }
-        if(output && monotonic_seconds()-output->progress>5)return 1;
+        if(!terminal_deadline && output && monotonic_seconds()-output->progress>5)return 1;
         if(input_used && monotonic_seconds()-input_started>5)return 1;
         if(client.get()>=0&&!handshake&&monotonic_seconds()-accepted_at>5)return 1;
         if(poisoned && !busy && !output && demand.empty() && monotonic_seconds()-failed_at>5)return 1;
@@ -276,9 +286,11 @@ int run_stream_bridge(const std::string& path,
                 }
                 last_id=c.id;
                 if(c.op==Close) {
+                    arm_terminal_deadline();
                     if(ready&&!busy&&!poisoned) {
                         demand.clear();probes.clear();pending_probes.clear();
-                        begin(c);closing_gracefully=true;close_deadline=monotonic_seconds()+1.5;
+                        begin(c);closing_gracefully=true;
+                        close_deadline=terminal_deadline-(TerminalGrace-SourceCloseGrace);
                     } else terminate(Response(c),0);
                     break;
                 }
@@ -287,8 +299,9 @@ int run_stream_bridge(const std::string& path,
             }
         }
         if(output&&client.get()>=0&&(fds[1].revents&POLLOUT)) {
-            try{if(output->send_to(client.get()))output.reset();}
+            try{if(output->send_to(client.get(),terminal_deadline))output.reset();}
             catch(...){return 0;}
+            if(terminal_deadline && monotonic_seconds()>=terminal_deadline)return result;
         }
         if(!terminating&&worker.channel.get()>=0&&(fds[2].revents&(POLLIN|POLLHUP|POLLERR))) {
             bool received=false;
