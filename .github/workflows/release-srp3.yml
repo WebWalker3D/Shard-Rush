@@ -1,0 +1,54 @@
+name: Publish tested SRP/3 release
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/package.py
+      - .github/workflows/release-srp3.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-shardrush-v0.4.0
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev libcurl4-openssl-dev libzstd-dev python3
+      - name: Build and run full test suite
+        run: |
+          make -j2
+          make test
+      - name: Package and verify exact release
+        run: |
+          ./build/shardrush version | grep -F 'Shard Rush 0.4.0 (SRP/3 opt-in'
+          python3 scripts/package.py
+          cd dist
+          sha256sum -c SHA256SUMS
+          test -f shardrush-0.4.0-linux-x86_64.tar.gz
+      - name: Publish immutable versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view v0.4.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'v0.4.0 already exists; refusing to replace it'
+            exit 0
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.4.0" >/dev/null 2>&1; then
+            echo 'v0.4.0 tag already exists; refusing to publish against an unverified tag' >&2
+            exit 1
+          fi
+          gh release create v0.4.0 \
+            dist/shardrush-0.4.0-linux-x86_64.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title 'Shard Rush 0.4.0 — SRP/3' --notes-file docs/releases/v0.4.0.md
