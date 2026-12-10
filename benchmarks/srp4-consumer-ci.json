@@ -1,0 +1,745 @@
+{
+  "adapter_sha256": "ee716d51cc09e0cdc4fae96a69ac030817bf658f46130a82b5ba256a6fb0aae6",
+  "binary_sha256": "97d6a419c642c6b443cd881cdecb6c6fa66a3160f023020524625e1bdf344435",
+  "host": {
+    "cpu_only": true,
+    "machine": "x86_64",
+    "numpy": "1.26.4",
+    "python": "3.12.3",
+    "system": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39"
+  },
+  "llama": {
+    "kairo": {
+      "complete_stats": {
+        "complete": 1,
+        "demand_reads": 193,
+        "fetched_bytes": 1185376,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 19,
+        "reused_bytes": 12659904,
+        "verified_bytes": 1185376
+      },
+      "completion_seconds": 0.0259366,
+      "cookie_read_bytes": 1573920,
+      "cookie_read_calls": 193,
+      "cookie_seek_calls": 104,
+      "fetched_ranges": [
+        [
+          0,
+          65536
+        ],
+        [
+          65536,
+          65536
+        ],
+        [
+          131072,
+          65536
+        ],
+        [
+          196608,
+          65536
+        ],
+        [
+          262144,
+          65536
+        ],
+        [
+          393216,
+          65536
+        ],
+        [
+          327680,
+          65536
+        ],
+        [
+          458752,
+          65536
+        ],
+        [
+          589824,
+          65536
+        ],
+        [
+          524288,
+          65536
+        ],
+        [
+          655360,
+          65536
+        ],
+        [
+          786432,
+          65536
+        ],
+        [
+          720896,
+          65536
+        ],
+        [
+          851968,
+          65536
+        ],
+        [
+          983040,
+          65536
+        ],
+        [
+          917504,
+          65536
+        ],
+        [
+          1048576,
+          65536
+        ],
+        [
+          1179648,
+          5728
+        ],
+        [
+          1114112,
+          65536
+        ]
+      ],
+      "first_result_seconds": 0.0236002,
+      "first_result_stats": {
+        "complete": 0,
+        "demand_reads": 193,
+        "fetched_bytes": 1185376,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 19,
+        "reused_bytes": 11474528,
+        "verified_bytes": 1185376
+      },
+      "first_verified_range_seconds": 0.00184956,
+      "generated_text": ", there was a little girl named Lily. She loved to play",
+      "generated_tokens": [
+        432,
+        383,
+        286,
+        261,
+        376,
+        298,
+        315,
+        421,
+        395,
+        317,
+        426,
+        338,
+        401,
+        396,
+        267,
+        337
+      ],
+      "logits_bytes": 32768,
+      "logits_sha256": "d0543a35743e5b53c4d32aa03bd893c4e2982f2b5fdb874a56f54eea9abe54e3",
+      "mode": "stream",
+      "model_load_seconds": 0.021886,
+      "prompt": "Once upon a time",
+      "prompt_tokens": [
+        1,
+        403,
+        407,
+        261,
+        378
+      ],
+      "raw_logits_bit_identical": true,
+      "source_identity": "kairo/1:b4b507f8f2722aeb235aa829963935ea3530f0e4ec3c6e1df79dc53bc4ebb1e7:entry:6eb13cb29285a956e21a2fc5493cec3406f0922d29bea72e15e2bb1aba0b0973",
+      "source_trust": "independently-pinned-manifest-sha256",
+      "token_ids_identical": true,
+      "vocab_size": 512
+    },
+    "local": {
+      "complete_stats": {
+        "complete": 0,
+        "demand_reads": 0,
+        "fetched_bytes": 0,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 0,
+        "reused_bytes": 0,
+        "verified_bytes": 0
+      },
+      "completion_seconds": -1,
+      "cookie_read_bytes": 0,
+      "cookie_read_calls": 0,
+      "cookie_seek_calls": 0,
+      "first_result_seconds": 0.00585345,
+      "first_result_stats": {
+        "complete": 0,
+        "demand_reads": 0,
+        "fetched_bytes": 0,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 0,
+        "reused_bytes": 0,
+        "verified_bytes": 0
+      },
+      "first_verified_range_seconds": -1,
+      "generated_text": ", there was a little girl named Lily. She loved to play",
+      "generated_tokens": [
+        432,
+        383,
+        286,
+        261,
+        376,
+        298,
+        315,
+        421,
+        395,
+        317,
+        426,
+        338,
+        401,
+        396,
+        267,
+        337
+      ],
+      "logits_bytes": 32768,
+      "logits_sha256": "d0543a35743e5b53c4d32aa03bd893c4e2982f2b5fdb874a56f54eea9abe54e3",
+      "mode": "local",
+      "model_load_seconds": 0.00411143,
+      "prompt": "Once upon a time",
+      "prompt_tokens": [
+        1,
+        403,
+        407,
+        261,
+        378
+      ],
+      "vocab_size": 512
+    },
+    "peer": {
+      "complete_stats": {
+        "complete": 1,
+        "demand_reads": 193,
+        "fetched_bytes": 1185376,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 19,
+        "reused_bytes": 0,
+        "verified_bytes": 1185376
+      },
+      "completion_seconds": 2.60329,
+      "cookie_read_bytes": 1573920,
+      "cookie_read_calls": 193,
+      "cookie_seek_calls": 104,
+      "fetched_ranges": [
+        [
+          0,
+          65536
+        ],
+        [
+          65536,
+          65536
+        ],
+        [
+          131072,
+          65536
+        ],
+        [
+          196608,
+          65536
+        ],
+        [
+          262144,
+          65536
+        ],
+        [
+          393216,
+          65536
+        ],
+        [
+          327680,
+          65536
+        ],
+        [
+          458752,
+          65536
+        ],
+        [
+          589824,
+          65536
+        ],
+        [
+          524288,
+          65536
+        ],
+        [
+          655360,
+          65536
+        ],
+        [
+          786432,
+          65536
+        ],
+        [
+          720896,
+          65536
+        ],
+        [
+          851968,
+          65536
+        ],
+        [
+          983040,
+          65536
+        ],
+        [
+          917504,
+          65536
+        ],
+        [
+          1048576,
+          65536
+        ],
+        [
+          1179648,
+          5728
+        ],
+        [
+          1114112,
+          65536
+        ]
+      ],
+      "first_result_seconds": 2.5204,
+      "first_result_stats": {
+        "complete": 0,
+        "demand_reads": 193,
+        "fetched_bytes": 1185376,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 19,
+        "reused_bytes": 0,
+        "verified_bytes": 1185376
+      },
+      "first_verified_range_seconds": 0.241781,
+      "generated_text": ", there was a little girl named Lily. She loved to play",
+      "generated_tokens": [
+        432,
+        383,
+        286,
+        261,
+        376,
+        298,
+        315,
+        421,
+        395,
+        317,
+        426,
+        338,
+        401,
+        396,
+        267,
+        337
+      ],
+      "logits_bytes": 32768,
+      "logits_sha256": "d0543a35743e5b53c4d32aa03bd893c4e2982f2b5fdb874a56f54eea9abe54e3",
+      "mode": "stream",
+      "model_load_seconds": 2.5185,
+      "prompt": "Once upon a time",
+      "prompt_tokens": [
+        1,
+        403,
+        407,
+        261,
+        378
+      ],
+      "raw_logits_bit_identical": true,
+      "source_identity": "srp4-generation:d8bcf371a6e4538264aa2a666614698874818e30d90ae3fa3c20b28465a93d5e",
+      "source_trust": "origin-authorized-generation",
+      "token_ids_identical": true,
+      "vocab_size": 512
+    }
+  },
+  "llama_revision": "758aae5ae0839f5fffb3aafc3bfa3c1da98269b0",
+  "measured_at_utc": "2026-12-10T14:46:57.836017+00:00",
+  "model_bytes": 1185376,
+  "model_sha256": "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
+  "moe": [
+    {
+      "answer_token": 26,
+      "carrier": "peer",
+      "complete_stats": {
+        "complete": true,
+        "demand_reads": 173,
+        "fetched_bytes": 2135392,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 33,
+        "reused_bytes": 0,
+        "verified_bytes": 2135392
+      },
+      "completion_call_seconds": 3.528554117999988,
+      "completion_seconds": 4.459526883000024,
+      "coverage": {
+        "complete": false,
+        "demand_reads": 173,
+        "fetched_bytes": 327680,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 5,
+        "reused_bytes": 0,
+        "verified_bytes": 327680
+      },
+      "directory_seconds": 0.007417667000026995,
+      "eager_logits_identical": true,
+      "fetched_ranges_at_first_result": [
+        [
+          0,
+          65536
+        ],
+        [
+          65536,
+          65536
+        ],
+        [
+          131072,
+          65536
+        ],
+        [
+          196608,
+          65536
+        ],
+        [
+          262144,
+          65536
+        ]
+      ],
+      "first_read_seconds": 0.24200382200001513,
+      "first_result_seconds": 0.5002776100000119,
+      "first_verified_range_seconds": 0.28007696299999907,
+      "input_token": 2,
+      "logits": [
+        0.05754765868186951,
+        -0.23420970141887665,
+        -0.1865251362323761,
+        -0.1113402247428894,
+        0.003866015002131462,
+        -0.08864545077085495,
+        0.009111656807363033,
+        -0.09986904263496399,
+        -0.012029309757053852,
+        0.01131614949554205,
+        -0.16498836874961853,
+        -0.14401666820049286,
+        -0.0009851157665252686,
+        -0.03305967152118683,
+        0.12573570013046265,
+        0.047033537179231644,
+        -0.051739271730184555,
+        -0.20449434220790863,
+        0.07684719562530518,
+        -0.08416081219911575,
+        0.06261256337165833,
+        0.00948544405400753,
+        -0.11279751360416412,
+        -0.028462376445531845,
+        -0.12451183795928955,
+        -0.035757556557655334,
+        0.13018515706062317,
+        0.050722211599349976,
+        0.04633457586169243,
+        0.045927565544843674,
+        -0.08108009397983551,
+        0.06037973612546921
+      ],
+      "logits_sha256": "7cccaabf2c890745e1f722150e20a9b3f677c4e5bad75cbb759e438e52fadcb9",
+      "model_sha256": "91f26f6394c116ec1647f35bacc6cbda5bbf46b136f68c51be73fce9c4515c5a",
+      "router_scores": [
+        4.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "selected_expert": 0,
+      "session_first_result_seconds": 0.7804578320000246,
+      "source": {
+        "block_size": 65536,
+        "identity": "srp4-generation:959ddadaf9f464bdf26c719a11843326aa4fe54ea3445b9f2efb684a736f9aae",
+        "size": 2135392,
+        "trust": "origin-authorized-generation"
+      },
+      "source_size": 2135392,
+      "unselected_expert_tensors": {
+        "expert.1.down.weight": {
+          "nbytes": 131072,
+          "offset": 431456
+        },
+        "expert.1.up.weight": {
+          "nbytes": 131072,
+          "offset": 300384
+        },
+        "expert.2.down.weight": {
+          "nbytes": 131072,
+          "offset": 693600
+        },
+        "expert.2.up.weight": {
+          "nbytes": 131072,
+          "offset": 562528
+        },
+        "expert.3.down.weight": {
+          "nbytes": 131072,
+          "offset": 955744
+        },
+        "expert.3.up.weight": {
+          "nbytes": 131072,
+          "offset": 824672
+        },
+        "expert.4.down.weight": {
+          "nbytes": 131072,
+          "offset": 1217888
+        },
+        "expert.4.up.weight": {
+          "nbytes": 131072,
+          "offset": 1086816
+        },
+        "expert.5.down.weight": {
+          "nbytes": 131072,
+          "offset": 1480032
+        },
+        "expert.5.up.weight": {
+          "nbytes": 131072,
+          "offset": 1348960
+        },
+        "expert.6.down.weight": {
+          "nbytes": 131072,
+          "offset": 1742176
+        },
+        "expert.6.up.weight": {
+          "nbytes": 131072,
+          "offset": 1611104
+        },
+        "expert.7.down.weight": {
+          "nbytes": 131072,
+          "offset": 2004320
+        },
+        "expert.7.up.weight": {
+          "nbytes": 131072,
+          "offset": 1873248
+        }
+      },
+      "untouched_expert_tensors": [
+        "expert.1.down.weight",
+        "expert.2.up.weight",
+        "expert.2.down.weight",
+        "expert.3.up.weight",
+        "expert.3.down.weight",
+        "expert.4.up.weight",
+        "expert.4.down.weight",
+        "expert.5.up.weight",
+        "expert.5.down.weight",
+        "expert.6.up.weight",
+        "expert.6.down.weight",
+        "expert.7.up.weight",
+        "expert.7.down.weight"
+      ]
+    },
+    {
+      "answer_token": 26,
+      "carrier": "kairo",
+      "complete_stats": {
+        "complete": true,
+        "demand_reads": 173,
+        "fetched_bytes": 2135392,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 33,
+        "reused_bytes": 11599872,
+        "verified_bytes": 2135392
+      },
+      "completion_call_seconds": 0.011198757999977715,
+      "completion_seconds": 0.03908287200005134,
+      "coverage": {
+        "complete": false,
+        "demand_reads": 173,
+        "fetched_bytes": 327680,
+        "prefetch_completed": 0,
+        "prefetch_pending": 0,
+        "requests": 5,
+        "reused_bytes": 11272192,
+        "verified_bytes": 327680
+      },
+      "directory_seconds": 0.006853642000010041,
+      "eager_logits_identical": true,
+      "fetched_ranges_at_first_result": [
+        [
+          0,
+          65536
+        ],
+        [
+          65536,
+          65536
+        ],
+        [
+          131072,
+          65536
+        ],
+        [
+          196608,
+          65536
+        ],
+        [
+          262144,
+          65536
+        ]
+      ],
+      "first_read_seconds": 0.001083042999994177,
+      "first_result_seconds": 0.009353258000032838,
+      "first_verified_range_seconds": 0.017073297000024468,
+      "input_token": 2,
+      "logits": [
+        0.05754765868186951,
+        -0.23420970141887665,
+        -0.1865251362323761,
+        -0.1113402247428894,
+        0.003866015002131462,
+        -0.08864545077085495,
+        0.009111656807363033,
+        -0.09986904263496399,
+        -0.012029309757053852,
+        0.01131614949554205,
+        -0.16498836874961853,
+        -0.14401666820049286,
+        -0.0009851157665252686,
+        -0.03305967152118683,
+        0.12573570013046265,
+        0.047033537179231644,
+        -0.051739271730184555,
+        -0.20449434220790863,
+        0.07684719562530518,
+        -0.08416081219911575,
+        0.06261256337165833,
+        0.00948544405400753,
+        -0.11279751360416412,
+        -0.028462376445531845,
+        -0.12451183795928955,
+        -0.035757556557655334,
+        0.13018515706062317,
+        0.050722211599349976,
+        0.04633457586169243,
+        0.045927565544843674,
+        -0.08108009397983551,
+        0.06037973612546921
+      ],
+      "logits_sha256": "7cccaabf2c890745e1f722150e20a9b3f677c4e5bad75cbb759e438e52fadcb9",
+      "model_sha256": "91f26f6394c116ec1647f35bacc6cbda5bbf46b136f68c51be73fce9c4515c5a",
+      "router_scores": [
+        4.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "selected_expert": 0,
+      "session_first_result_seconds": 0.026496000000008735,
+      "source": {
+        "block_size": 65536,
+        "identity": "kairo/1:87f9b613987d6a2b63bf7725a28fa737a11c31a8c2feb4433e141e0c7b37f1e2:entry:6eb13cb29285a956e21a2fc5493cec3406f0922d29bea72e15e2bb1aba0b0973",
+        "size": 2135392,
+        "trust": "independently-pinned-manifest-sha256"
+      },
+      "source_size": 2135392,
+      "unselected_expert_tensors": {
+        "expert.1.down.weight": {
+          "nbytes": 131072,
+          "offset": 431456
+        },
+        "expert.1.up.weight": {
+          "nbytes": 131072,
+          "offset": 300384
+        },
+        "expert.2.down.weight": {
+          "nbytes": 131072,
+          "offset": 693600
+        },
+        "expert.2.up.weight": {
+          "nbytes": 131072,
+          "offset": 562528
+        },
+        "expert.3.down.weight": {
+          "nbytes": 131072,
+          "offset": 955744
+        },
+        "expert.3.up.weight": {
+          "nbytes": 131072,
+          "offset": 824672
+        },
+        "expert.4.down.weight": {
+          "nbytes": 131072,
+          "offset": 1217888
+        },
+        "expert.4.up.weight": {
+          "nbytes": 131072,
+          "offset": 1086816
+        },
+        "expert.5.down.weight": {
+          "nbytes": 131072,
+          "offset": 1480032
+        },
+        "expert.5.up.weight": {
+          "nbytes": 131072,
+          "offset": 1348960
+        },
+        "expert.6.down.weight": {
+          "nbytes": 131072,
+          "offset": 1742176
+        },
+        "expert.6.up.weight": {
+          "nbytes": 131072,
+          "offset": 1611104
+        },
+        "expert.7.down.weight": {
+          "nbytes": 131072,
+          "offset": 2004320
+        },
+        "expert.7.up.weight": {
+          "nbytes": 131072,
+          "offset": 1873248
+        }
+      },
+      "untouched_expert_tensors": [
+        "expert.1.down.weight",
+        "expert.2.up.weight",
+        "expert.2.down.weight",
+        "expert.3.up.weight",
+        "expert.3.down.weight",
+        "expert.4.up.weight",
+        "expert.4.down.weight",
+        "expert.5.up.weight",
+        "expert.5.down.weight",
+        "expert.6.up.weight",
+        "expert.6.down.weight",
+        "expert.7.up.weight",
+        "expert.7.down.weight"
+      ]
+    }
+  ],
+  "qualified": true,
+  "schema": "srp4-consumer-qualification/1",
+  "scope": "Loopback CPU qualification; eager llama loading; tiny MoE harness is separate. No WAN, expXa or token-time production expert paging claim.",
+  "selected_corruption": [
+    {
+      "answer_produced": false,
+      "carrier": "peer",
+      "corrupted_offset": 103776,
+      "selected_expert_corruption_rejected": true
+    },
+    {
+      "answer_produced": false,
+      "carrier": "kairo",
+      "corrupted_offset": 103776,
+      "selected_expert_corruption_rejected": true
+    }
+  ],
+  "work_directory": "/home/runner/work/_temp/consumer-qualification"
+}

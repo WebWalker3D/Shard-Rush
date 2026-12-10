@@ -1,35 +1,104 @@
 {
   "schema": "shardrush-srp4-qualification/1",
   "version": "0.5.0",
-  "status": "candidate-awaiting-hosted-qualification-and-review-fixes",
+  "status": "implementation-qualified",
   "baseline_commit": "53678038fe573396e9e6fbb141bbc9543074fed0",
+  "tested_implementation_commit": "d50b24d2bc9786ca46c1effe34feb2fc7aa1c3a1",
+  "tested_implementation_tree": "b996f522b671868bc5da1efef0b71538fe40565b",
+  "ci": {
+    "push_run": "https://github.com/WebWalker3D/Shard-Rush/actions/runs/48571486981",
+    "pull_request_run": "https://github.com/WebWalker3D/Shard-Rush/actions/runs/48571504254",
+    "both_jobs_passed_on_both_events": true,
+    "python_tests_run": 163,
+    "python_tests_passed": 162,
+    "python_tests_skipped": 1,
+    "python_seconds": 84.377,
+    "skip": "Existing QUIC integration test requires OpenSSL 3.5; Ubuntu 24.04 has OpenSSL 3.0.13",
+    "transport_checks_passed": 24,
+    "strict_json_tests": "passed",
+    "compiler_or_resource_warnings": 0
+  },
+  "local_quic_gap_check": {
+    "test": "test_srp2.Srp2Tests.test_quic_push_pull_and_revision",
+    "result": "passed",
+    "seconds": 0.845,
+    "openssl": "3.5.10",
+    "same_implementation_tree": true
+  },
   "native": {
-    "full_python_tests": 96,
-    "transport_checks": 24,
-    "full_seconds": 57.942,
     "review_fix_native_tests": 27,
+    "transport_checks": 24,
     "review_fix_seconds": 6.714,
-    "progressive_liveness": "final 17 bytes returned while all source-prefix preads were denied"
+    "progressive_liveness": "final 17 bytes returned while all source-prefix preads were denied; completion then correctly failed at the denied prefix"
   },
   "kairo": {
-    "full_python_tests": 101,
-    "specific_test_methods": 30,
-    "full_seconds": 70.773,
+    "focused_python_tests": 33,
+    "focused_seconds": 20.011,
     "actual_go_enabled": true,
     "skipped": 0,
     "reference_commit": "28a03b90908962489c8b529b482865faecabd604",
     "go_binary_sha256": "cf61262134f92d7f8b0012374a11908a6b584bf35a38e548aa98752339378975"
   },
-  "combined_local_before_final_review_fixes": {
-    "python_tests_passed": 140,
-    "python_test_methods_discovered": 155,
-    "seconds": 75.582,
-    "unix_tests_reserved_for_hosted_linux": 15,
-    "reason": "Execution policy denies AF_UNIX creation; automatic escalation rejected; product tests unchanged",
-    "compiler_warnings": 0,
-    "package_extraction_and_required_contents": "passed"
+  "consumer_evidence": {
+    "report": "srp4-consumer-ci.json",
+    "report_sha256": "38da3198aab64fad2c41b9993025137776d69c29f6acba240633b456d215a38a",
+    "artifact_id": 16417697299,
+    "artifact_zip_sha256": "ddbcfde536eabb7e3a3014a6efa31538cd6433e13f85aec4e9319b3297a38d26",
+    "raw_peer_and_kairo_logits_independently_verified": true,
+    "measured_at_utc": "2026-12-10T14:46:57.836017+00:00",
+    "host": {
+      "cpu_only": true,
+      "machine": "x86_64",
+      "numpy": "1.26.4",
+      "python": "3.12.3",
+      "system": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39"
+    },
+    "binary_sha256": "97d6a419c642c6b443cd881cdecb6c6fa66a3160f023020524625e1bdf344435",
+    "adapter_sha256": "ee716d51cc09e0cdc4fae96a69ac030817bf658f46130a82b5ba256a6fb0aae6"
   },
-  "pretrained_local_baseline": {
+  "moe": [
+    {
+      "carrier": "peer",
+      "model_bytes": 2135392,
+      "fetched_at_first_result": 327680,
+      "first_result_fraction": 0.15345191889826318,
+      "first_result_requests": 5,
+      "untouched_expert_tensors": 13,
+      "all_eight_experts_reachable": true,
+      "eager_logits_identical": true,
+      "first_verified_range_seconds": 0.28007696299999907,
+      "session_first_result_seconds": 0.7804578320000246,
+      "completion_seconds": 4.459526883000024
+    },
+    {
+      "carrier": "kairo",
+      "model_bytes": 2135392,
+      "fetched_at_first_result": 327680,
+      "first_result_fraction": 0.15345191889826318,
+      "first_result_requests": 5,
+      "untouched_expert_tensors": 13,
+      "all_eight_experts_reachable": true,
+      "eager_logits_identical": true,
+      "first_verified_range_seconds": 0.017073297000024468,
+      "session_first_result_seconds": 0.026496000000008735,
+      "completion_seconds": 0.03908287200005134
+    }
+  ],
+  "selected_corruption": [
+    {
+      "answer_produced": false,
+      "carrier": "peer",
+      "corrupted_offset": 103776,
+      "selected_expert_corruption_rejected": true
+    },
+    {
+      "answer_produced": false,
+      "carrier": "kairo",
+      "corrupted_offset": 103776,
+      "selected_expert_corruption_rejected": true
+    }
+  ],
+  "pretrained": {
     "llama_commit": "758aae5ae0839f5fffb3aafc3bfa3c1da98269b0",
     "model_revision": "96f460f9c1e2ca43d0adc1c682b832525a2c0ea3",
     "model_bytes": 1185376,
@@ -37,15 +106,28 @@
     "generated_tokens": 16,
     "logit_bytes": 32768,
     "logits_sha256": "d0543a35743e5b53c4d32aa03bd893c4e2982f2b5fdb874a56f54eea9abe54e3",
-    "scope": "local pretrained CPU inference only; real bridge/carrier evidence pending hosted gate"
+    "local_peer_kairo_token_ids_identical": true,
+    "local_peer_kairo_raw_logits_bit_identical": true,
+    "all_model_bytes_fetched_before_first_result": true,
+    "scope": "Real pretrained CPU inference through an eager verified-read loader; separate from the early MoE harness"
   },
-  "pending": [
-    "remaining task review fixes",
-    "whole-branch review",
-    "complete unchanged Linux make-test suite",
-    "real peer and KAIRO early MoE inference",
-    "real peer and KAIRO pretrained token and raw-logit parity",
-    "exact final head hosted checks"
+  "merge_gate": "The final PR revision, including evidence and documentation, must pass the same hosted workflow before merging; see PR #2 checks.",
+  "unclaimed": [
+    "WAN speedup",
+    "production remote-expert paging",
+    "expXa integration",
+    "general quantized-GGUF tensor indexing",
+    "GPU performance",
+    "live Kairo changes",
+    "S3 service qualification"
   ],
-  "unclaimed": ["WAN speedup", "production remote-expert paging", "expXa integration", "GPU performance", "live Kairo changes", "S3 service qualification"]
+  "package": {
+    "version": "0.5.0",
+    "files": 99,
+    "safe_extraction": "passed",
+    "required_files_byte_comparison": "passed",
+    "extracted_binary_version": "passed",
+    "embedded_consumer_evidence_digest": "passed",
+    "archive_checksums": "Stored separately in CI artifact SHA256SUMS to avoid a self-referential archive hash."
+  }
 }
