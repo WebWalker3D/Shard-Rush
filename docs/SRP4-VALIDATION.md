@@ -83,8 +83,9 @@ The committed summary also records the report digest and executable hashes.
 
 Native tests independently implement wire authentication and Merkle calculations.
 The startup barrier test denies every prefix read yet returns the requested final
-17 bytes with one demand; subsequent completion hits the barrier and fails. This
-establishes delivery before a complete manifest scan.
+13 bytes, fetching and verifying the final 17-byte chunk with one demand;
+subsequent completion hits the barrier and fails. This establishes delivery before
+a complete manifest scan.
 
 Other cases include full 64 MiB DATA, empty/odd/tail catalogs, altered OPEN fields,
 descriptor tampering, session replay, authenticated corrupt/short data, wrong final

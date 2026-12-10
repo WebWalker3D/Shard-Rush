@@ -29,7 +29,7 @@
     "review_fix_native_tests": 27,
     "transport_checks": 24,
     "review_fix_seconds": 6.714,
-    "progressive_liveness": "final 17 bytes returned while all source-prefix preads were denied; completion then correctly failed at the denied prefix"
+    "progressive_liveness": "requested final 13 bytes returned, with the final 17-byte chunk fetched and verified in one demand while all source-prefix preads were denied; completion then correctly failed at the denied prefix"
   },
   "kairo": {
     "focused_python_tests": 33,
