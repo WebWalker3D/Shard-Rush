@@ -125,6 +125,7 @@ public:
   bool encrypted() const {return ssl_!=nullptr;}
   void use_v2() {version_=2;}
   void use_v3() {version_=3;}
+  void use_v4() {version_=4;}
   void set_peer_v2(bool value) {peer_v2_=value;}
   bool peer_v2() const {return peer_v2_;}
   void set_peer_tiles(bool value) {peer_tiles_=value;}

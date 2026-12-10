@@ -2,6 +2,7 @@
 #include "transport.hpp"
 #include "srp2.hpp"
 #include "srp3.hpp"
+#include "srp4.hpp"
 #include <deque>
 
 #include <algorithm>
@@ -60,7 +61,9 @@ Config config(const Options& o,bool server) {
   if(version=="1") c.protocol=1;
   else if(version=="2") c.protocol=2;
   else if(version=="3") c.protocol=3;
-  else if(version!="auto") throw Error("--protocol must be auto, 1, 2, or 3");
+  else if(version=="4") c.protocol=4;
+  else if(version!="auto") throw Error("--protocol must be auto, 1, 2, 3, or 4");
+  if(c.protocol==4) v4::validate_server_options(o);
   if(c.protocol==3 && c.transport.transport!="tcp") throw Error("SRP/3 currently requires TCP");
   c.transport.advertise_v2=c.protocol!=1;
   c.basis_path=o.get("basis");
@@ -70,7 +73,8 @@ Config config(const Options& o,bool server) {
   if(port==0 || port>65535) throw Error("port must be between 1 and 65535");
   c.port=uint16_t(port);
   c.chunk=parse_size(o.get("chunk-size","4MiB"));
-  if(c.chunk<4096 || c.chunk>MaxChunk) throw Error("chunk-size must be between 4KiB and 4MiB");
+  if(c.chunk<4096 || c.chunk>(c.protocol==4?64ULL*1024*1024:MaxChunk))
+    throw Error(c.protocol==4?"SRP/4 chunk-size must be between 4KiB and 64MiB":"chunk-size must be between 4KiB and 4MiB");
   auto maximum=o.number("max-streams",8), window=o.number("window",8);
   if(maximum<1 || maximum>MaxLanes) throw Error("max-streams must be between 1 and 32");
   if(window<1 || window>MaxWindow) throw Error("window must be between 1 and 32");
@@ -1092,6 +1096,7 @@ int client(const std::string& command,const Options& options,const Config& origi
 
 struct Server {
   Config config;
+  Options raw_options;
   Fd root;
   std::mutex mutex;
   std::map<std::string,std::shared_ptr<Transfer>> sessions;
@@ -1100,7 +1105,8 @@ struct Server {
   std::atomic<bool> finished_once{false};
   std::atomic<uint32_t> controls{0};
   bool once=false;
-  Server(Config c,int directory,bool single):config(std::move(c)),root(directory),once(single) {
+  Server(Config c,const Options& options,int directory,bool single):
+      config(std::move(c)),raw_options(options),root(directory),once(single) {
     if(root.get()<0)throw Error(errno_text("open server directory"));
   }
   void lane(std::unique_ptr<Channel>& ch,const Frame& f) {
@@ -1209,14 +1215,18 @@ struct Server {
       Frame first;
       // Clients may pre-connect authenticated lanes and close unused ones.
       try {first=ch->receive(ControlLimit);} catch(const std::exception&) {return;}
-      if(first.header.type==Open || first.header.type==Open2 || first.header.type==Open3) {
+      if(first.header.type==Open || first.header.type==Open2 || first.header.type==Open3 || first.header.type==v4::Open) {
         if(once) {
           bool expected=false;
           if(!attempted_once.compare_exchange_strong(expected,true))
             throw Error("one-shot server already accepted its OPEN attempt");
           owns_once=true;failed_once=true;
         }
-        control(ch,first);
+        if(first.header.type==v4::Open) {
+          if(controls.fetch_add(1)>=4) {--controls;throw Error("server has too many active transfers");}
+          struct ControlGuard {std::atomic<uint32_t>& count;~ControlGuard(){--count;}} guard{controls};
+          v4::serve(*ch,root.get(),raw_options,first,monotonic_seconds());
+        } else control(ch,first);
         if(owns_once)failed_once=false;
       }
       else if(first.header.type==Lane || first.header.type==Lane2 || first.header.type==Lane3)lane(ch,first);
@@ -1234,7 +1244,7 @@ int serve(const Options& options,const Config& config) {
   if(!options.positional.empty())throw Error("serve accepts options only");
   auto directory=options.get("dir");if(directory.empty())throw Error("serve requires --dir DIR");
   if(!config.basis_path.empty()) (void)open_basis(config.basis_path);
-  Server server(config,open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),options.has("once"));
+  Server server(config,options,open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),options.has("once"));
   const auto host=options.get("host","127.0.0.1");
   const auto& mode=config.transport.transport;
   Fd listener(mode=="quic" ? -1 : listen_tcp(host,config.port));
@@ -1304,6 +1314,9 @@ int peer_main(const std::string& command,const Args& args) {
   const std::set<std::string> known={"dir","host","port","once","name","output","streams","max-streams",
     "chunk-size","window","compression","protocol","basis","plain","cert","key","pin","ca","token-file","timeout","json","quiet","congestion","transport","help"};
   for(const auto& pair:options.values)if(!known.count(pair.first))throw Error("unknown peer option --"+pair.first);
+  // Explicit SRP/4 must dispatch before any legacy lane preconnections.
+  if((command=="send" || command=="receive") && options.get("protocol")=="4")
+    return v4::client(command,options,started);
   auto c=config(options,command=="serve");
   if(command=="serve")return serve(options,c);
   if(command=="send" || command=="receive")return client(command,options,c,started);

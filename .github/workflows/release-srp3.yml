@@ -1,10 +1,5 @@
-name: Publish tested SRP/3 release
+name: Historical SRP/3 release (manual, version guarded)
 on:
-  push:
-    branches: [main]
-    paths:
-      - scripts/package.py
-      - .github/workflows/release-srp3.yml
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +17,14 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - name: Require the historical source version
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('src/main.cpp').read_text()
+          if 'Shard Rush 0.4.0 (SRP/3 opt-in' not in source:
+              raise SystemExit('This historical workflow only publishes SRP/3 0.4.0; no release was changed.')
+          PY
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev libcurl4-openssl-dev libzstd-dev python3
       - name: Build and run full test suite
