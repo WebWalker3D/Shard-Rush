@@ -14,7 +14,16 @@ jobs:
         with:
           persist-credentials: false
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev libcurl4-openssl-dev libzstd-dev python3
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev libcurl4-openssl-dev libzstd-dev python3 python3-numpy
+      - name: Prepare hash-pinned upstream KAIRO/1 for interoperability tests
+        run: |
+          curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+            --max-time 180 --max-filesize 67108864 \
+            --output "$RUNNER_TEMP/kairo-release.tar.gz" \
+            https://github.com/WebWalker3D/KAIRO-1/releases/download/v0.1.0/kairo-transfer-0.1.0-linux-bundle.tar.gz
+          python3 scripts/prepare_kairo_interop.py --archive "$RUNNER_TEMP/kairo-release.tar.gz" \
+            --output "$RUNNER_TEMP/kairo-transfer"
+          echo "KAIRO_TRANSFER_BIN=$RUNNER_TEMP/kairo-transfer" >> "$GITHUB_ENV"
       - name: Build
         run: make -j2
       - name: Test
@@ -25,5 +34,37 @@ jobs:
         with:
           name: shardrush-linux-amd64
           path: |
-            dist/shardrush-0.4.0-linux-*.tar.gz
+            dist/shardrush-0.5.0-linux-*.tar.gz
             dist/SHA256SUMS
+  model-consumers:
+    name: Verified model consumers (CPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install CPU build and inference dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev libcurl4-openssl-dev libzstd-dev python3 python3-numpy cmake ninja-build
+      - name: Build Shard Rush
+        run: make -j2
+      - name: Build pinned llama.cpp and verified-read example
+        run: bash scripts/prepare_llama_qualification.sh "$RUNNER_TEMP/llama-qualification"
+      - name: Qualify early MoE inference and pretrained model parity
+        run: |
+          python3 scripts/qualify_consumers.py \
+            --binary "$GITHUB_WORKSPACE/build/shardrush" \
+            --llama-bin "$RUNNER_TEMP/llama-qualification/llama-srp4" \
+            --model "$RUNNER_TEMP/llama-qualification/stories260K.gguf" \
+            --output "$GITHUB_WORKSPACE/consumer-qualification.json" \
+            --work-dir "$RUNNER_TEMP/consumer-qualification"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: srp4-model-consumer-evidence
+          path: |
+            consumer-qualification.json
+            ${{ runner.temp }}/llama-qualification/dependency-receipt.json
+            ${{ runner.temp }}/consumer-qualification/*.json
+            ${{ runner.temp }}/consumer-qualification/*.log
+            ${{ runner.temp }}/consumer-qualification/*.bin

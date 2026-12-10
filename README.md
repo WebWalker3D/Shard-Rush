@@ -11,6 +11,11 @@ Use it to copy model weights, disk images, backups and other large files
 between servers, cloud GPU hosts and workstations you control. Both ends run
 the same `shardrush` executable; public HTTP(S) downloads need only the client.
 
+**Shard Rush 0.5.0 adds SRP/4 progressive verified reads and KAIRO/1 snapshot
+integration.** Transfer the first requested chunk before preparing the complete
+manifest, request model ranges in the order a consumer needs them, and retain
+whole-file or whole-snapshot verification for final publication.
+
 - **Parallel streams** over TLS 1.3 with certificate pinning and token
   authentication, with stream counts that adapt to the path.
 - **Delta transfers:** rebuild a new version from the old file already on the
@@ -28,10 +33,60 @@ the same `shardrush` executable; public HTTP(S) downloads need only the client.
 Copyright (c) 2026 Blaine Bouvier · **CPAL-1.0** ·
 [License](LICENSE) · [Attribution](NOTICE)
 
+## SRP/4 (0.5.0): use verified content while it arrives
+
+SRP/4 is an explicit `--protocol 4` option. The origin hashes each requested
+chunk and authenticates its descriptor before the receiver uses the bytes. A
+late chunk can be requested first; opening a source does not hash its prefix.
+The final Merkle seal commits the complete catalog. The ordinary destination
+file appears only after complete verification and durable publication.
+
+The same verified reader can consume an unchanged **KAIRO/1 repository** using
+an independently supplied manifest SHA-256. It maps file ranges across packs,
+verifies whole backing blocks, supports signed-URL tickets, and can publish a
+selected artifact with its dependencies or the complete snapshot.
+
+For example, with the authenticated server setup below:
+
+```bash
+shardrush receive SERVER_IP model.gguf --output ./model.gguf \
+  --protocol 4 --token-file ./shared-token.txt --pin SERVER_FINGERPRINT --json
+
+shardrush kairo inspect --base-url https://MODEL_ORIGIN \
+  --manifest-sha256 TRUSTED_MANIFEST_SHA256
+
+shardrush kairo pull --base-url https://MODEL_ORIGIN \
+  --manifest-sha256 TRUSTED_MANIFEST_SHA256 \
+  --select model.gguf --dest ./model-snapshot
+```
+
+The `shardrush stream` bridge exposes a private Unix socket to a persistent
+Python or C++ consumer. Demand reads take priority over queued prefetch.
+The Python SDK includes a bounded GGUF v3 index for F32/F16 tensors. The examples
+include a small MoE inference harness and a llama.cpp verified-read adapter.
+See [model streaming and runtime qualification](docs/MODEL-STREAMING.md) for the
+measured behavior and integration requirements.
+
+This first SRP/4 profile uses **one TCP connection, one outstanding demand,
+literal blocks, and explicit rerun recovery**. It accepts 4 KiB–64 MiB chunks.
+Parallel lanes, delta reconstruction, compression and live lane recovery remain
+available through SRP/2–3. Historical WAN results below describe those older
+profiles; they are not SRP/4 speed measurements.
+
+Default servers accept protocols 1–4. Default clients retain their existing
+SRP/1–2 negotiation. Explicit SRP/4 fails if the peer does not support it; select
+an older protocol deliberately when needed. Existing journals and wire formats
+are unchanged. Quantum Leap's existing SRP/3 integration therefore keeps its
+current contract.
+
+[SRP/4 wire and reader contract](docs/SRP4.md) ·
+[KAIRO/1 commands and trust](docs/KAIRO1-INTEGRATION.md) ·
+[Qualification evidence](docs/SRP4-VALIDATION.md)
+
 ## SRP/3 (0.4.0): transfer intelligence
 
 Explicitly select `--protocol 3` for TCP peer transfers. Servers in the
-default `auto` mode accept SRP/3, SRP/2 and SRP/1. Clients in `auto` retain
+default `auto` mode accept SRP/4, SRP/3, SRP/2 and SRP/1. Clients in `auto` retain
 their existing SRP/1–2 negotiation until SRP/3 receives WAN qualification.
 
 SRP/3 retains SRP/2 reconstruction recipes and adds measured grant windows,
@@ -71,18 +126,21 @@ The default automatically negotiates SRP/2 with a current peer and SRP/1 with
 an older peer. Use `--protocol 2` to require SRP/2, `--protocol 3` to explicitly enable the new TCP protocol, or `--protocol 1` to select
 the published legacy protocol. Public HTTP(S) servers use the HTTP downloader.
 
-## Install a release
+## Install the published SRP/3 release
 
-The release archive holds one x86-64 executable with OpenSSL, libcurl and
-Zstandard built in. It runs on Linux with glibc 2.39 or newer (for example
-Ubuntu 24.04, Debian 13, Fedora 40 and later).
+The existing `v0.4.0` release contains SRP/3. For the new SRP/4 code, build
+0.5.0 from this checkout using the next section, or obtain the corresponding
+versioned artifact from a successful CI run. The package contains
+`shardrush-VERSION/build/shardrush`, sources, tests and notices. Current packages
+use the build host's libraries and require compatible OpenSSL, libcurl,
+Zstandard, libstdc++ and glibc installations; dependencies are not bundled.
 
 ```bash
 curl -fsSLO https://github.com/WebWalker3D/Shard-Rush/releases/download/v0.4.0/shardrush-0.4.0-linux-x86_64.tar.gz
 curl -fsSLO https://github.com/WebWalker3D/Shard-Rush/releases/download/v0.4.0/SHA256SUMS
 sha256sum -c SHA256SUMS
 tar xzf shardrush-0.4.0-linux-x86_64.tar.gz
-install -Dm755 shardrush-0.4.0-linux-x86_64/shardrush "$HOME/.local/bin/shardrush"
+install -Dm755 shardrush-0.4.0/build/shardrush "$HOME/.local/bin/shardrush"
 shardrush version
 ```
 
@@ -101,6 +159,13 @@ make test
 Requirements: a C++17 compiler, OpenSSL 3, libcurl 7.85 or newer, Zstandard,
 POSIX/Linux interfaces, and Python 3.10+ for tests. Build uses only installed
 libraries; no dependency downloads occur during `make`.
+
+NumPy is optional for the small MoE example and its inference test. The actual
+KAIRO Go interoperability test runs when `KAIRO_TRANSFER_BIN` points to the
+verified upstream executable; CI prepares it explicitly. A normal `make test`
+does not download or execute an unverified external dependency. The optional
+llama.cpp example has separate pinned build and qualification instructions in
+[MODEL-STREAMING.md](docs/MODEL-STREAMING.md).
 
 Run directly as `./build/shardrush`, or install for your user:
 

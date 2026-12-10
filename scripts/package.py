@@ -20,18 +20,18 @@ def main():
         parser.error("Run make first")
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    name = f"shardrush-0.4.0-linux-{platform.machine()}"
+    name = f"shardrush-0.5.0-linux-{platform.machine()}"
     archive = output / f"{name}.tar.gz"
-    top = "shardrush-0.4.0"
+    top = "shardrush-0.5.0"
     files = [root / p for p in ("LICENSE", "NOTICE", "THIRD_PARTY.md", "README.md", "Makefile", ".gitignore")]
-    for directory in ("src", "tests", "docs", "scripts", "benchmarks"):
+    for directory in ("src", "tests", "docs", "scripts", "benchmarks", "sdk", "examples"):
         for path in sorted((root / directory).rglob("*")):
             if not path.is_file() or path.is_symlink():
                 continue
             relative = path.relative_to(root)
             if "__pycache__" in relative.parts or (directory == "benchmarks" and "work" in relative.parts):
                 continue
-            if path.suffix not in {".cpp", ".hpp", ".py", ".md", ".json", ".csv", ".txt"}:
+            if path.suffix not in {".c", ".cpp", ".hpp", ".py", ".sh", ".md", ".json", ".csv", ".txt"}:
                 continue
             files.append(path)
     files.append(binary)

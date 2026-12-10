@@ -1,0 +1,51 @@
+{
+  "schema": "shardrush-srp4-qualification/1",
+  "version": "0.5.0",
+  "status": "candidate-awaiting-hosted-qualification-and-review-fixes",
+  "baseline_commit": "53678038fe573396e9e6fbb141bbc9543074fed0",
+  "native": {
+    "full_python_tests": 96,
+    "transport_checks": 24,
+    "full_seconds": 57.942,
+    "review_fix_native_tests": 27,
+    "review_fix_seconds": 6.714,
+    "progressive_liveness": "final 17 bytes returned while all source-prefix preads were denied"
+  },
+  "kairo": {
+    "full_python_tests": 101,
+    "specific_test_methods": 30,
+    "full_seconds": 70.773,
+    "actual_go_enabled": true,
+    "skipped": 0,
+    "reference_commit": "28a03b90908962489c8b529b482865faecabd604",
+    "go_binary_sha256": "cf61262134f92d7f8b0012374a11908a6b584bf35a38e548aa98752339378975"
+  },
+  "combined_local_before_final_review_fixes": {
+    "python_tests_passed": 140,
+    "python_test_methods_discovered": 155,
+    "seconds": 75.582,
+    "unix_tests_reserved_for_hosted_linux": 15,
+    "reason": "Execution policy denies AF_UNIX creation; automatic escalation rejected; product tests unchanged",
+    "compiler_warnings": 0,
+    "package_extraction_and_required_contents": "passed"
+  },
+  "pretrained_local_baseline": {
+    "llama_commit": "758aae5ae0839f5fffb3aafc3bfa3c1da98269b0",
+    "model_revision": "96f460f9c1e2ca43d0adc1c682b832525a2c0ea3",
+    "model_bytes": 1185376,
+    "model_sha256": "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
+    "generated_tokens": 16,
+    "logit_bytes": 32768,
+    "logits_sha256": "d0543a35743e5b53c4d32aa03bd893c4e2982f2b5fdb874a56f54eea9abe54e3",
+    "scope": "local pretrained CPU inference only; real bridge/carrier evidence pending hosted gate"
+  },
+  "pending": [
+    "remaining task review fixes",
+    "whole-branch review",
+    "complete unchanged Linux make-test suite",
+    "real peer and KAIRO early MoE inference",
+    "real peer and KAIRO pretrained token and raw-logit parity",
+    "exact final head hosted checks"
+  ],
+  "unclaimed": ["WAN speedup", "production remote-expert paging", "expXa integration", "GPU performance", "live Kairo changes", "S3 service qualification"]
+}
