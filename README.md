@@ -20,13 +20,31 @@ the same `shardrush` executable; public HTTP(S) downloads need only the client.
 - **Fast HTTP(S) downloads** with safe range sharding.
 - **One round trip** to open a session; optional experimental QUIC transport.
 
-[Download 0.3.0](https://github.com/WebWalker3D/Shard-Rush/releases/latest) ·
+[Download latest release](https://github.com/WebWalker3D/Shard-Rush/releases/latest) ·
 [Real-network benchmarks](BENCHMARK.md) ·
 [SRP/2 benchmarks with raw results](docs/SRP2-BENCHMARKS.md) ·
 [Protocol and interoperability](docs/SRP2.md) · [Wire format](docs/SRP2-WIRE.md)
 
 Copyright (c) 2026 Blaine Bouvier · **CPAL-1.0** ·
 [License](LICENSE) · [Attribution](NOTICE)
+
+## SRP/3 (0.4.0): transfer intelligence
+
+Explicitly select `--protocol 3` for TCP peer transfers. Servers in the
+default `auto` mode accept SRP/3, SRP/2 and SRP/1. Clients in `auto` retain
+their existing SRP/1–2 negotiation until SRP/3 receives WAN qualification.
+
+SRP/3 retains SRP/2 reconstruction recipes and adds measured grant windows,
+small endgame grants, idle-lane assistance, reassignment of unverified shards
+after a recoverable data-lane disconnect, per-shard checkpointing, and a
+geometry-bound SHA-256 Merkle manifest.
+Integrity, malformed-protocol and disk errors remain fatal. A lost control
+connection or all lanes failing still requires durable resume. No concurrent
+speculative writes, public swarm discovery, or partial-file publication are
+introduced. See [SRP/3 specification](docs/SRP3.md).
+
+The published 0.3.0 WAN results below remain historical SRP/2 results;
+they are not SRP/3 benchmarks.
 
 ## How SRP/2 moves a file
 
@@ -50,7 +68,7 @@ filesystems with sparse support. Each peer verifies the same ordered manifest,
 and rerunning a command revalidates saved partials.
 
 The default automatically negotiates SRP/2 with a current peer and SRP/1 with
-an older peer. Use `--protocol 2` to require SRP/2 or `--protocol 1` to select
+an older peer. Use `--protocol 2` to require SRP/2, `--protocol 3` to explicitly enable the new TCP protocol, or `--protocol 1` to select
 the published legacy protocol. Public HTTP(S) servers use the HTTP downloader.
 
 ## Install a release
@@ -60,11 +78,11 @@ Zstandard built in. It runs on Linux with glibc 2.39 or newer (for example
 Ubuntu 24.04, Debian 13, Fedora 40 and later).
 
 ```bash
-curl -fsSLO https://github.com/WebWalker3D/Shard-Rush/releases/download/v0.3.0/shardrush-0.3.0-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/WebWalker3D/Shard-Rush/releases/download/v0.3.0/SHA256SUMS
+curl -fsSLO https://github.com/WebWalker3D/Shard-Rush/releases/download/v0.4.0/shardrush-0.4.0-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/WebWalker3D/Shard-Rush/releases/download/v0.4.0/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar xzf shardrush-0.3.0-linux-x86_64.tar.gz
-install -Dm755 shardrush-0.3.0-linux-x86_64/shardrush "$HOME/.local/bin/shardrush"
+tar xzf shardrush-0.4.0-linux-x86_64.tar.gz
+install -Dm755 shardrush-0.4.0-linux-x86_64/shardrush "$HOME/.local/bin/shardrush"
 shardrush version
 ```
 

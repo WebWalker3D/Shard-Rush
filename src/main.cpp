@@ -9,7 +9,7 @@
 #include <openssl/crypto.h>
 #include <zstd.h>
 
-static void help(){std::cout<<R"HELP(Shard Rush 0.3.0 — SRP/2 native Linux file transfer
+static void help(){std::cout<<R"HELP(Shard Rush 0.4.0 — SRP/3 native Linux file transfer
 Copyright (c) 2026 Blaine Bouvier • CPAL-1.0
 https://github.com/WebWalker3D/Shard-Rush
 
@@ -29,7 +29,7 @@ Peer authentication (required):
   --plain                    Explicit unencrypted trusted-network mode
 
 Performance:
-  --protocol auto|1|2        Peer wire protocol (default: highest common version)
+  --protocol auto|1|2|3      SRP/3 explicit opt-in; auto negotiates SRP/1 or SRP/2
   --basis FILE               SRP/2 receiver-local basis for file reconstruction
   --streams auto|N           Adaptive lanes or fixed count
   --max-streams N            Adaptive ceiling (default 8)
@@ -46,7 +46,8 @@ Performance:
 
 Transfers resume saved partials when the same command is rerun.
 Completed destination files are never silently overwritten.
-SRP/2 uses verified reconstruction recipes over TCP and TLS 1.3.
+SRP/3 adds adaptive grants, lane recovery and Merkle manifests over TCP.
+SRP/2 and SRP/1 remain compatible.
 Public downloads use standards-compatible HTTP(S).
 See README.md, docs/PROTOCOL.md and docs/BENCHMARKS.md.
 )HELP";}
@@ -56,7 +57,7 @@ int main(int argc,char** argv){
   std::string command=argv[1];sr::Args args;for(int i=2;i<argc;++i)args.emplace_back(argv[i]);
   if(command=="--help"||command=="help"||command=="-h"){help();return 0;}
   for(const auto& a:args)if(a=="--help"||a=="-h"){help();return 0;}
-  if(command=="version"||command=="--version"){auto* curl=curl_version_info(CURLVERSION_NOW);std::cout<<"Shard Rush 0.3.0 (SRP/2, SRP/1 compatible)\nCopyright (c) 2026 Blaine Bouvier | CPAL-1.0\nhttps://github.com/WebWalker3D/Shard-Rush\n"<<OpenSSL_version(OPENSSL_VERSION)<<" (peer QUIC "<<(sr::quic_available()?"yes":"no")<<")\nlibcurl "<<curl->version<<" (HTTP/2 "<<((curl->features&CURL_VERSION_HTTP2)?"yes":"no")<<", HTTP/3 "<<((curl->features&CURL_VERSION_HTTP3)?"yes":"no")<<")\nzstd "<<ZSTD_versionString()<<'\n';return 0;}
+  if(command=="version"||command=="--version"){auto* curl=curl_version_info(CURLVERSION_NOW);std::cout<<"Shard Rush 0.4.0 (SRP/3 opt-in, SRP/2 and SRP/1 compatible)\nCopyright (c) 2026 Blaine Bouvier | CPAL-1.0\nhttps://github.com/WebWalker3D/Shard-Rush\n"<<OpenSSL_version(OPENSSL_VERSION)<<" (peer QUIC "<<(sr::quic_available()?"yes":"no")<<")\nlibcurl "<<curl->version<<" (HTTP/2 "<<((curl->features&CURL_VERSION_HTTP2)?"yes":"no")<<", HTTP/3 "<<((curl->features&CURL_VERSION_HTTP3)?"yes":"no")<<")\nzstd "<<ZSTD_versionString()<<'\n';return 0;}
   try{
     if(command=="keygen")return sr::keygen_main(args);
     if(command=="serve"||command=="send"||command=="receive")return sr::peer_main(command,args);

@@ -752,7 +752,7 @@ uint64_t advertise(Channel& ch, int basis_fd, const std::vector<Piece>& grant, A
 }
 
 Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t compression, bool use_basis,
-                  Anchors* anchors) {
+                  Anchors* anchors, PieceCallback on_piece) {
   validate_grant(grant, compression);
   AnchorState* anchored = use_basis && anchors ? &anchors->state : nullptr;
   Result result;
@@ -767,6 +767,7 @@ Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t 
     if (wholly_sparse(fd, piece)) {
       std::vector<Op> ops{{Zero, uint32_t(piece.length)}};
       auto digest = zero_digest(uint32_t(piece.length));
+      if(on_piece) on_piece(piece.id,digest,{});
       send_recipe(ch, piece, raw, ops, digest, compression, result.stats);
       result.hashes.push_back(digest);
       continue;
@@ -777,6 +778,7 @@ Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t 
                         : make_recipe(fd, grant, index, raw, catalog, use_basis, state);
     auto digest = ops.size() == 1 && ops.front().kind == Zero ?
       zero_digest(uint32_t(piece.length)) : sha256(raw.data(), raw.size());
+    if(on_piece) on_piece(piece.id,digest,{});
     send_recipe(ch, piece, raw, ops, digest, compression, result.stats);
     result.hashes.push_back(digest);
   }
@@ -785,13 +787,14 @@ Result send_batch(Channel& ch, int fd, const std::vector<Piece>& grant, uint8_t 
 
 // In anchored mode the caller already sent this grant's TILES frame with advertise().
 Result receive_batch(Channel& ch, int fd, int basis_fd, const std::vector<Piece>& grant,
-                     uint8_t compression, bool use_basis, Anchors* anchors) {
+                     uint8_t compression, bool use_basis, Anchors* anchors, PieceCallback on_piece) {
   validate_grant(grant, compression);
   AnchorState* anchored = use_basis && anchors ? &anchors->state : nullptr;
   Result result;
   Catalog catalog;
   if (use_basis && !anchored) advertise_basis(ch, basis_fd, grant, catalog, result.stats);
   DecoderState state;
+  Stats previous{};
   for (uint32_t index = 0; index < grant.size(); ++index) {
     const auto& piece = grant[index];
     uint64_t limit = 4 + uint64_t(max_ops(piece.length, anchored)) * DescriptorSize + piece.length + 32;
@@ -800,6 +803,12 @@ Result receive_batch(Channel& ch, int fd, int basis_fd, const std::vector<Piece>
     auto digest = reconstruct(ch, fd, basis_fd, grant, index, ops, catalog, state, result.stats);
     result.hashes.push_back(digest);
     result.stats.wire_bytes += HeaderSize + header.length;
+    if(on_piece) {
+      const auto& now=result.stats;
+      on_piece(piece.id,digest,{now.wire_bytes-previous.wire_bytes,now.literal_bytes-previous.literal_bytes,
+        now.basis_bytes-previous.basis_bytes,now.repeat_bytes-previous.repeat_bytes,now.zero_bytes-previous.zero_bytes});
+      previous=now;
+    }
   }
   return result;
 }

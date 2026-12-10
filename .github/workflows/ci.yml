@@ -25,5 +25,5 @@ jobs:
         with:
           name: shardrush-linux-amd64
           path: |
-            dist/shardrush-0.2.0-linux-*.tar.gz
+            dist/shardrush-0.4.0-linux-*.tar.gz
             dist/SHA256SUMS
